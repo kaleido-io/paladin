@@ -46,7 +46,7 @@ func (p *lockControlledPersistence) TakeNamedLock(_ context.Context, _ persisten
 func queryAllPendingRows(t *testing.T, ss *stateManager) []pendingPrivateStateData {
 	t.Helper()
 	var rows []pendingPrivateStateData
-	err := ss.p.DB().Find(&rows).Error
+	err := ss.p.DB(context.Background()).Find(&rows).Error
 	require.NoError(t, err)
 	return rows
 }
@@ -54,7 +54,7 @@ func queryAllPendingRows(t *testing.T, ss *stateManager) []pendingPrivateStateDa
 // seedPendingRow inserts a row directly, bypassing business logic.
 func seedPendingRow(t *testing.T, ss *stateManager, contract string, stateID pldtypes.HexBytes, blockNumber int64) {
 	t.Helper()
-	err := ss.p.DB().Create(&pendingPrivateStateData{
+	err := ss.p.DB(context.Background()).Create(&pendingPrivateStateData{
 		StateID:     stateID.String(),
 		Contract:    contract,
 		BlockNumber: blockNumber,
@@ -446,5 +446,17 @@ func TestCheckPendingPrivateStateDataForContract_MultipleRows_Incomplete(t *test
 
 	complete, err := ss.CheckPendingPrivateStateDataForContract(ctx, ss.p.NOTX(), contractAddr.String(), 100)
 	require.NoError(t, err)
+	assert.False(t, complete)
+}
+
+func TestCheckPendingPrivateStateDataForContract_DBError(t *testing.T) {
+	ctx, ss, db, _, done := newDBMockStateManager(t)
+	defer done()
+
+	db.ExpectQuery("SELECT.*count.*pending_private_state_data").WillReturnError(fmt.Errorf("db count error"))
+
+	contractAddr := *pldtypes.RandAddress()
+	complete, err := ss.CheckPendingPrivateStateDataForContract(ctx, ss.p.NOTX(), contractAddr.String(), 100)
+	require.ErrorContains(t, err, "db count error")
 	assert.False(t, complete)
 }

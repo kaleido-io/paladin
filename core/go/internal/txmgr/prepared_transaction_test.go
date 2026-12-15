@@ -30,7 +30,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/pldtypes"
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/query"
 	"github.com/google/uuid"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -123,7 +123,7 @@ func TestPreparedTransactionRealDB(t *testing.T) {
 				Function:       "doThing1",
 			},
 			ABI: abi.ABI{{Type: abi.Function, Name: "doThing1"}},
-		}, pldapi.SubmitModeAuto)
+		}, pldapi.SubmitModeAuto, false)
 		require.NoError(t, err)
 		_, err = txm.insertTransactions(ctx, dbTX, []*components.ValidatedTransaction{parentTx}, false)
 		return err

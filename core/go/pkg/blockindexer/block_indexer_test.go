@@ -30,8 +30,8 @@ import (
 	"github.com/LFDT-Paladin/paladin/config/pkg/pldconf"
 	"github.com/LFDT-Paladin/paladin/core/mocks/rpcclientmocks"
 	"github.com/google/uuid"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
-	"github.com/hyperledger/firefly-signer/pkg/ethtypes"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/ethtypes"
 
 	"github.com/LFDT-Paladin/paladin/core/pkg/persistence"
 	"github.com/LFDT-Paladin/paladin/core/pkg/persistence/mockpersistence"
@@ -653,7 +653,7 @@ func TestBlockIndexerListenFromCurrentUsingCheckpointBlock(t *testing.T) {
 	blocks, receipts := testBlockArray(t, 15)
 	mockBlocksRPCCalls(mRPC, blocks, receipts)
 
-	bi.persistence.DB().Table("indexed_blocks").Create(&pldapi.IndexedBlock{
+	bi.persistence.DB(context.Background()).Table("indexed_blocks").Create(&pldapi.IndexedBlock{
 		Number: 12345,
 		Hash:   pldtypes.MustParseBytes32(pldtypes.RandHex(32)),
 	})
@@ -893,11 +893,10 @@ func TestBlockIndexerResetsAfterHashLookupFail(t *testing.T) {
 	assert.True(t, sentFail)
 
 	// Check that the event stream goroutines are now running
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		es := bi.eventStreams[eventStream.Definition().ID]
-		assert.NotNil(c, es.detectorDone, "Event stream detector should be started after reset")
-		assert.NotNil(c, es.dispatcherDone, "Event stream dispatcher should be started after reset")
-	}, testTimeout(t), 100*time.Millisecond, "Event streams should be started after reset")
+	<-bi.eventStreamsStarted
+	es = bi.eventStreams[eventStream.Definition().ID]
+	require.NotNil(t, es.detectorDone, "Event stream detector should be started after reset")
+	require.NotNil(t, es.dispatcherDone, "Event stream dispatcher should be started after reset")
 }
 
 func TestBlockIndexerResetsAfterReceiptIntegrityFail(t *testing.T) {
@@ -955,11 +954,90 @@ func TestBlockIndexerResetsAfterReceiptIntegrityFail(t *testing.T) {
 
 	assert.True(t, sentFail)
 
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		es := bi.eventStreams[eventStream.Definition().ID]
-		assert.NotNil(c, es.detectorDone, "Event stream detector should be started after reset")
-		assert.NotNil(c, es.dispatcherDone, "Event stream dispatcher should be started after reset")
-	}, testTimeout(t), 100*time.Millisecond, "Event streams should be started after reset")
+	<-bi.eventStreamsStarted
+	es = bi.eventStreams[eventStream.Definition().ID]
+	require.NotNil(t, es.detectorDone, "Event stream detector should be started after reset")
+	require.NotNil(t, es.dispatcherDone, "Event stream dispatcher should be started after reset")
+}
+
+func TestEventStreamDeliversEveryEventAcrossReceiptIntegrityReset(t *testing.T) {
+	for _, failBlock := range []int{3, 6, 9, 12} {
+		t.Run(fmt.Sprintf("fail_block_%d", failBlock), func(t *testing.T) {
+			_, bi, mRPC, blDone := newTestBlockIndexer(t)
+			defer blDone()
+
+			const blockCount = 15
+			blocks, receipts := testBlockArray(t, blockCount)
+
+			var mux sync.Mutex
+			sentFail := false
+			mockBlocksRPCCallsDynamic(mRPC, func(args mock.Arguments) ([]*BlockInfoJSONRPC, map[string][]*TXReceiptJSONRPC) {
+				mux.Lock()
+				defer mux.Unlock()
+				if !sentFail &&
+					args[2].(string) == "eth_getBlockReceipts" &&
+					args[3].([]interface{})[0].(ethtypes.HexBytes0xPrefix).Equals(blocks[failBlock].Hash) {
+					sentFail = true
+					badReceipts := make(map[string][]*TXReceiptJSONRPC, len(receipts))
+					for hash, blockReceipts := range receipts {
+						badReceipts[hash] = blockReceipts
+					}
+					badReceipts[blocks[failBlock].Hash.String()] = []*TXReceiptJSONRPC{}
+					return blocks, badReceipts
+				}
+				return blocks, receipts
+			})
+			mockBlockListenerNil(mRPC)
+
+			delivered := map[string]bool{}
+			err := bi.Start(&InternalEventStream{
+				HandlerDBTX: func(ctx context.Context, dbTX persistence.DBTX, batch *EventDeliveryBatch) error {
+					// Hold the stream behind the indexer so the reset lands while it has events queued.
+					time.Sleep(5 * time.Millisecond)
+					dbTX.AddPostCommit(func(ctx context.Context) {
+						mux.Lock()
+						defer mux.Unlock()
+						for _, e := range batch.Events {
+							delivered[fmt.Sprintf("%d/%d", e.BlockNumber, e.LogIndex)] = true
+						}
+					})
+					return nil
+				},
+				Definition: &EventStreamDefinition{
+					Name: "unit_test",
+					Config: EventStreamConfig{
+						BatchSize:    confutil.P(1),
+						BatchTimeout: confutil.P("1ms"),
+					},
+					Sources: []EventStreamSource{{
+						ABI: abi.ABI{testABI[1], testABI[2]},
+					}},
+				},
+			})
+			require.NoError(t, err)
+
+			require.Eventually(t, func() bool {
+				var checkpoints []*EventStreamCheckpoint
+				require.NoError(t, bi.persistence.DB(t.Context()).Table("event_stream_checkpoints").Find(&checkpoints).Error)
+				return len(checkpoints) == 1 && checkpoints[0].BlockNumber >= blockCount-1
+			}, 20*time.Second, 10*time.Millisecond)
+
+			mux.Lock()
+			defer mux.Unlock()
+			assert.True(t, sentFail)
+			var missing []string
+			// A batch that ends partway through block 0 checkpoints block 0, so block 0 is left out. A real chain's
+			// genesis block carries no events.
+			for b := 1; b < blockCount; b++ {
+				for _, logIndex := range []int{1, 2} {
+					if k := fmt.Sprintf("%d/%d", b, logIndex); !delivered[k] {
+						missing = append(missing, k)
+					}
+				}
+			}
+			assert.Empty(t, missing)
+		})
+	}
 }
 
 func TestBlockIndexerDispatcherFallsBehindHead(t *testing.T) {
@@ -1626,7 +1704,7 @@ func TestQueryIndexedTransactionsHasPaladinReceipt(t *testing.T) {
 	require.Len(t, txs, 1)
 	require.Equal(t, txHash, txs[0].Hash)
 
-	err = bi.persistence.DB().Exec(`INSERT INTO transaction_receipts ("transaction", domain, indexed, success, tx_hash) VALUES (?, ?, ?, ?, ?)`,
+	err = bi.persistence.DB(ctx).Exec(`INSERT INTO transaction_receipts ("transaction", domain, indexed, success, tx_hash) VALUES (?, ?, ?, ?, ?)`,
 		uuid.New(),
 		"",
 		pldtypes.TimestampNow(),

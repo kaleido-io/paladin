@@ -34,7 +34,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/algorithms"
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/verifiers"
 	"github.com/google/uuid"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
 	"gorm.io/gorm/clause"
 )
 
@@ -42,20 +42,20 @@ import (
 // We keep this separate from the pldapi.TransactionXYZ interfaces that clients and applications use to interact
 // with this, so we have a separation of concerns on the GORM annotations and data serialization format
 type persistedTransaction struct {
-	ID                 uuid.UUID                             `gorm:"column:id;primaryKey"`
-	IdempotencyKey     *string                               `gorm:"column:idempotency_key"`
-	SubmitMode         pldtypes.Enum[pldapi.SubmitMode]      `gorm:"column:submit_mode"`
-	Type               pldtypes.Enum[pldapi.TransactionType] `gorm:"column:type"`
-	Created            pldtypes.Timestamp                    `gorm:"column:created;autoCreateTime:false"` // set by code before insert
-	ABIReference       *pldtypes.Bytes32                     `gorm:"column:abi_ref"`
-	Function           *string                               `gorm:"column:function"`
-	Domain             *string                               `gorm:"column:domain"`
-	From               string                                `gorm:"column:from"`
-	To                 *pldtypes.EthAddress                  `gorm:"column:to"`
-	Data               pldtypes.RawJSON                      `gorm:"column:data"` // we always store in JSON object format
-	TransactionDeps        []*transactionDep        `gorm:"foreignKey:transaction;references:id"`
-	TransactionChainedDeps []*transactionChainedDep `gorm:"foreignKey:transaction;references:id"`
-	TransactionReceipt     *transactionReceipt      `gorm:"foreignKey:transaction;references:id"`
+	ID                     uuid.UUID                             `gorm:"column:id;primaryKey"`
+	IdempotencyKey         *string                               `gorm:"column:idempotency_key"`
+	SubmitMode             pldtypes.Enum[pldapi.SubmitMode]      `gorm:"column:submit_mode"`
+	Type                   pldtypes.Enum[pldapi.TransactionType] `gorm:"column:type"`
+	Created                pldtypes.Timestamp                    `gorm:"column:created;autoCreateTime:false"` // set by code before insert
+	ABIReference           *pldtypes.Bytes32                     `gorm:"column:abi_ref"`
+	Function               *string                               `gorm:"column:function"`
+	Domain                 *string                               `gorm:"column:domain"`
+	From                   string                                `gorm:"column:from"`
+	To                     *pldtypes.EthAddress                  `gorm:"column:to"`
+	Data                   pldtypes.RawJSON                      `gorm:"column:data"` // we always store in JSON object format
+	TransactionDeps        []*transactionDep                     `gorm:"foreignKey:transaction;references:id"`
+	TransactionChainedDeps []*transactionChainedDep              `gorm:"foreignKey:transaction;references:id"`
+	TransactionReceipt     *transactionReceipt                   `gorm:"foreignKey:transaction;references:id"`
 }
 
 type transactionDep struct {
@@ -216,16 +216,13 @@ func (tm *txManager) pickFunction(ctx context.Context, pa *pldapi.StoredABI, req
 	}, nil
 }
 
-func (tm *txManager) parseDataBytes(ctx context.Context, e *abi.Entry, dataBytes []byte) (cv *abi.ComponentValue, err error) {
-	// We might have the function selector
+func (tm *txManager) parseDataBytes(ctx context.Context, e *abi.Entry, dataBytes []byte) (*abi.ComponentValue, error) {
+	// ABI encoded parameters are a multiple of 32 bytes, so 4 extra bytes matching the selector can only be the selector
 	selector := e.FunctionSelectorBytes()
-	if len(dataBytes) >= len(selector) && len(dataBytes)%32 == 4 && bytes.Equal(selector, dataBytes[0:4]) {
-		cv, err = e.Inputs.DecodeABIDataCtx(ctx, selector, 4) // we will run out of data if this is not right, so safe to do first
+	if len(dataBytes)%32 == 4 && bytes.Equal(selector, dataBytes[0:4]) {
+		return e.Inputs.DecodeABIDataCtx(ctx, dataBytes, 4)
 	}
-	if cv == nil || err != nil {
-		cv, err = e.Inputs.DecodeABIDataCtx(ctx, dataBytes, 0)
-	}
-	return cv, err
+	return e.Inputs.DecodeABIDataCtx(ctx, dataBytes, 0)
 }
 
 func (tm *txManager) parseInputs(
@@ -297,7 +294,7 @@ func (tm *txManager) prepareTransactionNewDBTX(ctx context.Context, tx *pldapi.T
 func (tm *txManager) CallTransaction(ctx context.Context, dbTX persistence.DBTX, result any, call *pldapi.TransactionCall) (err error) {
 	ctx = log.WithComponent(ctx, "txmanager")
 
-	txi, err := tm.resolveNewTransaction(ctx, dbTX, &call.TransactionInput, pldapi.SubmitModeCall)
+	txi, err := tm.resolveNewTransaction(ctx, dbTX, &call.TransactionInput, pldapi.SubmitModeCall, false)
 	if err != nil {
 		return err
 	}
@@ -366,7 +363,9 @@ func (tm *txManager) PrepareChainedPrivateTransaction(ctx context.Context, dbTX 
 	if tx.IdempotencyKey == "" {
 		return nil, i18n.NewError(ctx, msgs.MsgTxMgrPrivateChainedTXIdemKey)
 	}
-	newTX, err := tm.resolveNewTransaction(ctx, dbTX, tx, submitMode)
+	// A chained transaction may be prepared without a sender, which must then be resolved with
+	// ResolveChainedPrivateTransactionSender before it is persisted
+	newTX, err := tm.resolveNewTransaction(ctx, dbTX, tx, submitMode, tx.From == "")
 	if err == nil {
 		chained = &components.ChainedPrivateTransaction{
 			OriginalSenderLocator: originalSender,
@@ -379,6 +378,17 @@ func (tm *txManager) PrepareChainedPrivateTransaction(ctx context.Context, dbTX 
 		}
 	}
 	return chained, err
+}
+
+func (tm *txManager) ResolveChainedPrivateTransactionSender(ctx context.Context, dbTX persistence.DBTX, chained *components.ChainedPrivateTransaction, from string) error {
+	ctx = log.WithComponent(ctx, "txmanager")
+	localFrom, qualifiedFrom, err := tm.resolveLocalSender(ctx, dbTX, from)
+	if err != nil {
+		return err
+	}
+	chained.NewTransaction.LocalFrom = localFrom
+	chained.NewTransaction.Transaction.From = qualifiedFrom
+	return nil
 }
 
 func (tm *txManager) ChainPrivateTransactions(ctx context.Context, dbTX persistence.DBTX, chainedTxns []*components.ChainedPrivateTransaction) error {
@@ -417,8 +427,7 @@ func (tm *txManager) ChainPrivateTransactions(ctx context.Context, dbTX persiste
 		}
 		log.L(ctx).Warnf("insert count mismatch - checking for idempotency key clashes: %v", idempotencyKeys)
 		var txsInDB []*persistedTransaction
-		err := dbTX.DB().
-			WithContext(ctx).
+		err := dbTX.DB(ctx).
 			Select("id", "created", "idempotency_key").
 			Where("idempotency_key in (?)", idempotencyKeys).
 			Find(&txsInDB).
@@ -452,9 +461,8 @@ func (tm *txManager) ChainPrivateTransactions(ctx context.Context, dbTX persiste
 }
 
 func (tm *txManager) writeChainingRecords(ctx context.Context, dbTX persistence.DBTX, chainingRecords []*persistedChainedDispatch) error {
-	return dbTX.DB().
+	return dbTX.DB(ctx).
 		Clauses(clause.OnConflict{DoNothing: true}).
-		WithContext(ctx).
 		Create(chainingRecords).Error
 }
 
@@ -497,7 +505,7 @@ func (tm *txManager) processNewTransactions(ctx context.Context, dbTX persistenc
 	txIDs = make([]uuid.UUID, len(txs))
 
 	for i, tx := range txs {
-		txi, err := tm.resolveNewTransaction(ctx, dbTX, tx, submitMode)
+		txi, err := tm.resolveNewTransaction(ctx, dbTX, tx, submitMode, false)
 		if err != nil {
 			return nil, err
 		}
@@ -518,7 +526,7 @@ func (tm *txManager) processNewTransactions(ctx context.Context, dbTX persistenc
 		}
 	}
 
-	// Public transactions need key resolution and validation
+	// Public transactions need key resolution and a gas limit
 	if len(publicTxs) > 0 {
 		kr := tm.keyManager.KeyResolverForDBTX(dbTX)
 		for i, ptx := range publicTxs {
@@ -527,7 +535,9 @@ func (tm *txManager) processNewTransactions(ctx context.Context, dbTX persistenc
 				ptx.From, err = pldtypes.ParseEthAddress(resolvedKey.Verifier.Verifier)
 			}
 			if err == nil {
-				err = tm.publicTxMgr.ValidateTransaction(ctx, dbTX, ptx)
+				var gas pldtypes.HexUint64
+				gas, err = tm.publicTxMgr.ResolveGasLimit(ctx, dbTX, ptx.From, ptx.To, ptx.Data, &ptx.PublicTxOptions)
+				ptx.Gas = &gas
 			}
 			if err != nil {
 				return nil, err
@@ -615,7 +625,7 @@ func (tm *txManager) resolvePrivateDomain(ctx context.Context, dbTX persistence.
 	return nil
 }
 
-func (tm *txManager) resolveNewTransaction(ctx context.Context, dbTX persistence.DBTX, tx *pldapi.TransactionInput, submitMode pldapi.SubmitMode) (*components.ValidatedTransaction, error) {
+func (tm *txManager) resolveNewTransaction(ctx context.Context, dbTX persistence.DBTX, tx *pldapi.TransactionInput, submitMode pldapi.SubmitMode, unresolvedSender bool) (*components.ValidatedTransaction, error) {
 	txID := uuid.New()
 	// Useful to have a correlation from transactionID to idempotencyKey in the logs
 	log.L(ctx).Debugf("Resolving new transaction TransactionID: %s, idempotencyKey: %s ", txID, tx.IdempotencyKey)
@@ -628,6 +638,9 @@ func (tm *txManager) resolveNewTransaction(ctx context.Context, dbTX persistence
 	case pldapi.TransactionTypePublic:
 		if submitMode == pldapi.SubmitModeExternal {
 			return nil, i18n.NewError(ctx, msgs.MsgTxMgrPrivateOnlyForPrepare)
+		}
+		if len(tx.DependsOn) > 0 {
+			return nil, i18n.NewError(ctx, msgs.MsgTxMgrDependsOnPrivateOnly)
 		}
 	default:
 		return nil, i18n.NewError(ctx, msgs.MsgTxMgrInvalidTXType)
@@ -645,29 +658,14 @@ func (tm *txManager) resolveNewTransaction(ctx context.Context, dbTX persistence
 	tx.Data = normalizedJSON
 
 	var localFrom string
-	bypassFromCheck := submitMode == pldapi.SubmitModePrepare || /* no checking on from for prepare */
+	bypassFromCheck := unresolvedSender ||
+		submitMode == pldapi.SubmitModePrepare || /* no checking on from for prepare */
 		(submitMode == pldapi.SubmitModeCall && tx.From == "") /* call is allowed no sender */
 	if !bypassFromCheck {
-		if strings.HasPrefix(tx.From, "eth_address:") {
-			addr := strings.TrimPrefix(tx.From, "eth_address:")
-			if _, err := pldtypes.ParseEthAddress(addr); err != nil {
-				return nil, i18n.WrapError(ctx, err, msgs.MsgTxMgrVerifierNotEthAddress, addr)
-			}
-			// Doing the reverse lookup here means that we can persist the identifier on the transaction. It does mean that the
-			// identifier will later be resolved back to the verifier but this should just be a cache read
-			mapping, err := tm.keyManager.ReverseKeyLookup(ctx, dbTX, algorithms.ECDSA_SECP256K1, verifiers.ETH_ADDRESS, addr)
-			if err != nil {
-				return nil, err
-			}
-			tx.From = mapping.Identifier
+		localFrom, tx.From, err = tm.resolveLocalSender(ctx, dbTX, tx.From)
+		if err != nil {
+			return nil, err
 		}
-
-		identifier, node, err := pldtypes.PrivateIdentityLocator(tx.From).Validate(ctx, tm.localNodeName, false)
-		if err != nil || node != tm.localNodeName {
-			return nil, i18n.WrapError(ctx, err, msgs.MsgTxMgrPublicSenderNotValidLocal, tx.From)
-		}
-		localFrom = identifier
-		tx.From = fmt.Sprintf("%s@%s", identifier, node)
 	}
 
 	return &components.ValidatedTransaction{
@@ -683,6 +681,30 @@ func (tm *txManager) resolveNewTransaction(ctx context.Context, dbTX persistence
 		},
 		PublicTxData: publicTxData,
 	}, nil
+}
+
+// resolveLocalSender returns the unqualified identifier of a sender that must be local to this node, and its
+// fully qualified locator.
+func (tm *txManager) resolveLocalSender(ctx context.Context, dbTX persistence.DBTX, from string) (string, string, error) {
+	if strings.HasPrefix(from, "eth_address:") {
+		addr := strings.TrimPrefix(from, "eth_address:")
+		if _, err := pldtypes.ParseEthAddress(addr); err != nil {
+			return "", "", i18n.WrapError(ctx, err, msgs.MsgTxMgrVerifierNotEthAddress, addr)
+		}
+		// Doing the reverse lookup here means that we can persist the identifier on the transaction. It does mean that the
+		// identifier will later be resolved back to the verifier but this should just be a cache read
+		mapping, err := tm.keyManager.ReverseKeyLookup(ctx, dbTX, algorithms.ECDSA_SECP256K1, verifiers.ETH_ADDRESS, addr)
+		if err != nil {
+			return "", "", err
+		}
+		from = mapping.Identifier
+	}
+
+	identifier, node, err := pldtypes.PrivateIdentityLocator(from).Validate(ctx, tm.localNodeName, false)
+	if err != nil || node != tm.localNodeName {
+		return "", "", i18n.WrapError(ctx, err, msgs.MsgTxMgrPublicSenderNotValidLocal, from)
+	}
+	return identifier, fmt.Sprintf("%s@%s", identifier, node), nil
 }
 
 func (tm *txManager) ResolveTransactionInputs(ctx context.Context, dbTX persistence.DBTX, tx *pldapi.TransactionInput) (*components.ResolvedFunction, *abi.ComponentValue, pldtypes.RawJSON, error) {
@@ -782,8 +804,7 @@ func (tm *txManager) insertTransactions(ctx context.Context, dbTX persistence.DB
 	}
 
 	log.L(ctx).Debugf("insertTransactions to table 'transactions'")
-	insert := dbTX.DB().
-		WithContext(ctx).
+	insert := dbTX.DB(ctx).
 		Table("transactions").
 		Omit("TransactionDeps", "TransactionChainedDeps")
 	if ignoreConflicts {
@@ -793,14 +814,14 @@ func (tm *txManager) insertTransactions(ctx context.Context, dbTX persistence.DB
 	err := txInsertResult.Error
 	if err == nil {
 		log.L(ctx).Debugf("insertTransactions to table 'transaction_history'")
-		err = dbTX.DB().
+		err = dbTX.DB(ctx).
 			Table("transaction_history").
 			Create(txhs).
 			Error
 	}
 	if err == nil && len(transactionDeps) > 0 {
 		log.L(ctx).Debugf("insertTransactions to table 'transaction_deps'")
-		err = dbTX.DB().
+		err = dbTX.DB(ctx).
 			Table("transaction_deps").
 			Clauses(clause.OnConflict{DoNothing: true}). // for idempotency retry
 			Create(transactionDeps).
@@ -808,7 +829,7 @@ func (tm *txManager) insertTransactions(ctx context.Context, dbTX persistence.DB
 	}
 	if err == nil && len(transactionChainedDeps) > 0 {
 		log.L(ctx).Debugf("insertTransactions to table 'transaction_chained_deps'")
-		err = dbTX.DB().
+		err = dbTX.DB(ctx).
 			Table("transaction_chained_deps").
 			Clauses(clause.OnConflict{DoNothing: true}).
 			Create(transactionChainedDeps).
@@ -904,8 +925,7 @@ func (tm *txManager) UpdateTransaction(ctx context.Context, id uuid.UUID, tx *pl
 
 func (tm *txManager) processUpdatedTransaction(ctx context.Context, dbTX persistence.DBTX, id *uuid.UUID, validatedTransaction *components.ValidatedTransaction) error {
 	// only update the fields which might have changed with this request
-	err := dbTX.DB().
-		WithContext(ctx).
+	err := dbTX.DB(ctx).
 		Table("transactions").
 		Where("id = ?", id).
 		Updates(&persistedTransaction{
@@ -935,7 +955,7 @@ func (tm *txManager) processUpdatedTransaction(ctx context.Context, dbTX persist
 			MaxFeePerGas:         tx.MaxFeePerGas,
 			MaxPriorityFeePerGas: tx.MaxPriorityFeePerGas,
 		}
-		err = dbTX.DB().
+		err = dbTX.DB(ctx).
 			Table("transaction_history").
 			Create(txh).
 			Error

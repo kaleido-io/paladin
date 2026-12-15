@@ -11,7 +11,7 @@ The primary classes of privacy preserving smart contracts are:
 - EVM Private Smart Contracts verified by Privacy Group endorsement
      - Learn more about [Pente](./pente.md)
 
-> TODO: Feel like a high-level diagram would be helpful here.
+<!-- TODO: Feel like a high-level diagram would be helpful here. -->
 
 ## DvP, PvP and other use cases
 
@@ -47,7 +47,8 @@ See the [Programming Model](./programming_model.md) section for more information
 
 The first type of atomic interop supported by Paladin is approval-based atomic transactions.
 
-![Approval-based atomic transaction flow](../images/approval_based_atomic_tx.jpg){.zoomable-image}
+![Approval-based atomic transaction flow](../images/approval_based_atomic_tx.jpg)
+{: .zoomable-image }
 
 In the above example Bob and Sally are performing a DvP of some privacy preserving cash tokens, and some privacy preserving bond tokens, in coordination with a programmed EVM private smart contract that _only Bob and Sally are party to_.
 

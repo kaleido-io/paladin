@@ -22,12 +22,11 @@ import (
 
 	"github.com/LFDT-Paladin/paladin/core/internal/components"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/common"
-	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/coordinator/grapher"
-	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/coordinator/statevisibilitytracker"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/coordinator/transaction"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/statemachine"
 	"github.com/LFDT-Paladin/paladin/core/mocks/componentsmocks"
 	"github.com/LFDT-Paladin/paladin/core/mocks/coordinatortransactionmocks"
+	"github.com/LFDT-Paladin/paladin/core/mocks/graphermocks"
 	engineProto "github.com/LFDT-Paladin/paladin/core/pkg/proto/engine"
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/pldtypes"
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/prototk"
@@ -47,15 +46,26 @@ func newDispatchedTxMock(t *testing.T) (*coordinatortransactionmocks.Coordinator
 	tx.EXPECT().GetID().Return(txID).Maybe()
 	tx.EXPECT().GetCurrentState().Return(transaction.State_Dispatched).Maybe()
 	// GetSnapshot is called by action_SendHeartbeat when building the coordinator heartbeat payload.
-	tx.EXPECT().GetSnapshot(mock.Anything).Return(nil, &common.SnapshotDispatchedTransaction{
-		SnapshotPooledTransaction: common.SnapshotPooledTransaction{ID: txID},
-	}, nil, nil).Maybe()
+	tx.EXPECT().GetSnapshot(mock.Anything).Return(nil, &engineProto.SnapshotDispatchedTransaction{Id: txID.String()}, nil, nil).Maybe()
 	// HandleEvent is called by action_PropagateHeartbeatIntervalToTransactions on each heartbeat tick.
 	tx.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*common.HeartbeatIntervalEvent")).Return(nil).Maybe()
-	// HasDispatchedPublicTransaction is called by action_NudgeDispatchLoop to track in-flight counts.
-	tx.EXPECT().HasDispatchedPublicTransaction().Return(true).Maybe()
 	// GetOriginatorNode is called by updateOriginatorActivity in STATIC/SENDER modes.
 	tx.EXPECT().GetOriginatorNode().Return("originator-node").Maybe()
+	return tx, txID
+}
+
+// newSelectableTxMock creates a mock coordinator transaction in Pooled state that moves to Assembling
+// when it is selected, which it expects exactly once.
+func newSelectableTxMock(t *testing.T) (*coordinatortransactionmocks.CoordinatorTransaction, uuid.UUID) {
+	t.Helper()
+	tx := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txID := uuid.New()
+	state := transaction.State_Pooled
+	tx.EXPECT().GetID().Return(txID).Maybe()
+	tx.EXPECT().GetCurrentState().RunAndReturn(func() transaction.State { return state }).Maybe()
+	tx.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.SelectedEvent")).
+		Run(func(context.Context, common.Event) { state = transaction.State_Assembling }).
+		Return(nil).Once()
 	return tx, txID
 }
 
@@ -64,7 +74,7 @@ func Test_queueEventInternal_QueuesPriorityEvent(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	c, mocks := builder.Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
-	require.NoError(t, c.Start(ctx))
+	c.Start(ctx)
 	defer func() {
 		cancel()
 		c.WaitForDone(t.Context())
@@ -81,7 +91,7 @@ func Test_TryQueueEvent_QueuesToEventLoop(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	c, mocks := builder.Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
-	require.NoError(t, c.Start(ctx))
+	c.Start(ctx)
 	defer func() {
 		cancel()
 		c.WaitForDone(t.Context())
@@ -195,9 +205,13 @@ func TestCoordinator_WhenIdle_TransactionsDelegated_BlockHeightToleranceExceeded
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	// diff = |100 - 0| = 100 > 10 → block height rejection.
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "node2", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "node2", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("node2")))
@@ -233,8 +247,8 @@ func TestCoordinator_WhenIdle_EndorsementRequestReceived_BlockHeightToleranceExc
 	// Block height difference (100 - 0 = 100) exceeds tolerance (10) → rejection.
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node2", mocks)
@@ -272,9 +286,8 @@ func TestCoordinator_WhenIdle_EndorsementRequestReceived_PrivateStateDataPending
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -327,7 +340,9 @@ func TestCoordinator_WhenObserving_DelegatedTransactions_HigherPriority_Transiti
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	// action_ProcessDelegatedTransactions sends an acknowledgment.
-	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", "del-1", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationResponse) bool {
+		return msg.DelegationId == "del-1"
+	})).Return(nil)
 	// OnTransitionTo Elect fires action_SendHandoverRequest.
 	mocks.TransportWriter.EXPECT().SendHandoverRequest(mock.Anything, "node2", mock.Anything).Return(nil)
 
@@ -350,7 +365,9 @@ func TestCoordinator_WhenObserving_DelegatedTransactions_LowerPriority_RejectsAn
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	// action_RejectDelegationRequest sends a rejection naming the current active coordinator.
-	mocks.TransportWriter.EXPECT().SendDelegationRejection(mock.Anything, "originator-node", "del-1", mock.Anything, "node1", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendDelegationRejection(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+		return msg.DelegationId == "del-1" && msg.ActiveCoordinator == "node1" && msg.RejectionReason == engineProto.RejectionReason_NOT_CURRENT_DELEGATE
+	})).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
 		FromNode:     "originator-node",
@@ -374,9 +391,13 @@ func TestCoordinator_WhenObserving_TransactionsDelegated_BlockHeightToleranceExc
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
@@ -413,8 +434,8 @@ func TestCoordinator_WhenObserving_EndorsementRequestReceived_BlockHeightToleran
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node1", mocks)
@@ -452,9 +473,8 @@ func TestCoordinator_WhenObserving_EndorsementRequestReceived_PrivateStateDataPe
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -506,7 +526,9 @@ func TestCoordinator_WhenElectRequestTimeoutFires_NudgesHandoverRequest(t *testi
 	// IdempotentRequest has requestTime == nil, so its first Nudge() always sends immediately.
 	mocks.TransportWriter.EXPECT().SendHandoverRequest(mock.Anything, "node2", mock.Anything).Return(nil).Once()
 	c.pendingHandoverRequest = common.NewIdempotentRequest(ctx, c.clock, c.requestTimeout, func(ctx context.Context, _ uuid.UUID) error {
-		return c.transportWriter.SendHandoverRequest(ctx, c.currentActiveCoordinator, c.contractAddress)
+		return c.transportWriter.SendHandoverRequest(ctx, c.currentActiveCoordinator, &engineProto.CoordinatorHandoverRequest{
+			ContractAddress: c.contractAddress.HexString(),
+		})
 	})
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &RequestTimeoutIntervalEvent{}))
@@ -532,8 +554,8 @@ func TestCoordinator_WhenElectStateTimeoutFires_TransitionsToActive(t *testing.T
 	// action_ImportStatesAndLocks did NOT run: no HeartbeatReceivedEvent on this path, grapher stays empty.
 	exported, err := c.grapher.ExportStatesAndLocks(ctx, "node1")
 	require.NoError(t, err)
-	assert.Empty(t, exported.OutputState, "no states must be imported on state-timeout path")
-	assert.Empty(t, exported.LockedState, "no locks must be imported on state-timeout path")
+	assert.Empty(t, exported.GetStates(), "no states must be imported on state-timeout path")
+	assert.Empty(t, exported.GetLocks(), "no locks must be imported on state-timeout path")
 }
 
 func TestCoordinator_WhenElect_HeartbeatInterval_PropagatesAndSendsHeartbeatAndStaysElect(t *testing.T) {
@@ -578,22 +600,17 @@ func TestCoordinator_WhenElect_ActiveCoordinatorClosing_TransitionsDirectlyToAct
 
 	// Construct a confirmed lock + its output state so we can verify the grapher absorbed them.
 	stateID := pldtypes.HexBytes{0x01, 0x02, 0x03, 0x04}
+	schemaID := pldtypes.Bytes32(pldtypes.RandBytes(32))
 	confirmedAtBlock := uint64(99)
-	lock := &grapher.StateLock{
-		State:            stateID,
-		ConfirmedAtBlock: &confirmedAtBlock,
-	}
-	outputState := &statevisibilitytracker.OutputState{
-		AllowedNodes: []string{"node1"},
-	}
-	outputState.ID = stateID
 
 	event := &common.HeartbeatReceivedEvent{
 		FromNode: "node2",
 		CoordinatorSnapshot: &common.CoordinatorSnapshot{
 			CoordinatorState: common.CoordinatorState_Closing,
-			Locks:            []*grapher.StateLock{lock},
-			OutputStates:     []*statevisibilitytracker.OutputState{outputState},
+			StateSnapshot: &prototk.StateSnapshot{
+				States: []*prototk.SnapshotState{{State: &prototk.EndorsableState{Id: stateID.String(), SchemaId: schemaID.String()}, AllowedNodes: []string{"node1"}, Labels: &prototk.StateLabels{}}},
+				Locks:  []*prototk.SnapshotStateLock{{StateId: stateID.String(), Type: prototk.SnapshotStateLock_CREATE, ConfirmedAtBlock: &confirmedAtBlock}},
+			},
 		},
 	}
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
@@ -606,8 +623,11 @@ func TestCoordinator_WhenElect_ActiveCoordinatorClosing_TransitionsDirectlyToAct
 	// action_ImportStatesAndLocks ran: the grapher must now hold the imported state and lock.
 	exported, err := c.grapher.ExportStatesAndLocks(ctx, "node1")
 	require.NoError(t, err)
-	assert.Len(t, exported.OutputState, 1, "imported output state must be visible to node1")
-	assert.Len(t, exported.LockedState, 1, "imported confirmed lock must be present in grapher")
+	assert.Len(t, exported.GetStates(), 1, "imported output state must be visible to node1")
+	assert.Len(t, exported.GetLocks(), 1, "imported confirmed lock must be present in grapher")
+	// The labelled state is offered to ahead-of-chain queries.
+	candidates, _ := c.grapher.SnapshotView(ctx, "node1")
+	assert.Len(t, candidates, 1, "a labelled imported state must be queryable ahead-of-chain")
 }
 
 func TestCoordinator_WhenElect_StaysElect_OnHeartbeatFromCurrentCoordinator_WhenStillActive(t *testing.T) {
@@ -782,9 +802,13 @@ func TestCoordinator_WhenElect_TransactionsDelegated_BlockHeightToleranceExceede
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
@@ -797,12 +821,11 @@ func TestCoordinator_WhenElect_TransactionStateTransition_ToFinal_CleansUpAndSta
 	txID := uuid.New()
 	txFinal.EXPECT().GetID().Return(txID).Maybe()
 	txFinal.EXPECT().GetCurrentState().Return(transaction.State_Final).Maybe()
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Elect).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Elect).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2").
 		Transactions(txFinal).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 1, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
@@ -810,25 +833,6 @@ func TestCoordinator_WhenElect_TransactionStateTransition_ToFinal_CleansUpAndSta
 	}))
 	assert.Equal(t, State_Elect, c.GetCurrentState())
 	assert.Empty(t, c.transactionsByID, "action_CleanUpTransaction must remove the finalised transaction")
-}
-
-func TestCoordinator_WhenElect_TransactionStateTransition_ToPooled_AddsToPool(t *testing.T) {
-	ctx := t.Context()
-	tx := coordinatortransactionmocks.NewCoordinatorTransaction(t)
-	txID := uuid.New()
-	tx.EXPECT().GetID().Return(txID).Maybe()
-	tx.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
-	c, _ := NewCoordinatorBuilderForTesting(t, State_Elect).
-		NodeName("node1").
-		CurrentActiveCoordinator("node2").
-		Transactions(tx).
-		Build()
-	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
-		TransactionID: txID,
-		ToState:       transaction.State_Pooled,
-	}))
-	assert.Equal(t, State_Elect, c.GetCurrentState())
-	assert.Contains(t, c.pooledTransactions, tx, "action_PoolTransaction must add the transaction to the pool")
 }
 
 func TestCoordinator_WhenElect_EndorsementRequestReceived_HigherPriority_NoInflight_TransitionsToObserving(t *testing.T) {
@@ -856,7 +860,7 @@ func TestCoordinator_WhenElect_EndorsementRequestReceived_HigherPriority_Infligh
 		CoordinatorPriorityList("node1", "node2", "node3").
 		Transactions(tx).
 		Build()
-	c.inFlightTxns[txID] = tx // mark as unconfirmed dispatched
+	c.inFlightTxns[txID] = struct{}{} // mark as unconfirmed dispatched
 
 	event := newEndorsementEventForStateMachineTest(t, "node1", mocks, true)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
@@ -900,9 +904,8 @@ func TestCoordinator_WhenElect_EndorsementRequestReceived_LowerPriority_RejectsA
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR,
-		int64(0), int64(0), int64(0),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-lp-test", "ik-lp-test",
+			engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR, int64(0), int64(0), int64(0)),
 	).Return(nil)
 
 	event := newLowerPriorityEndorsementEvent(t, "node3", mocks, true) // node3 < node1 in priority
@@ -927,8 +930,8 @@ func TestCoordinator_WhenElect_EndorsementRequestReceived_BlockHeightToleranceEx
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node1", mocks) // node1 is higher priority
@@ -968,9 +971,8 @@ func TestCoordinator_WhenElect_EndorsementRequestReceived_PrivateStateDataPendin
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -1033,32 +1035,31 @@ func TestCoordinator_WhenPreparedReceivesClosingHeartbeat_TransitionsToActiveAnd
 	// Construct a confirmed lock + its output state so we can verify the grapher absorbed them.
 	stateID := pldtypes.HexBytes{0x01, 0x02, 0x03, 0x04}
 	confirmedAtBlock := uint64(99)
-	lock := &grapher.StateLock{
-		State:            stateID,
-		ConfirmedAtBlock: &confirmedAtBlock,
-	}
-	outputState := &statevisibilitytracker.OutputState{
-		AllowedNodes: []string{"node1"},
-	}
-	outputState.ID = stateID
 
+	// The snapshot state carries no labels: it can never be advertised as a ref and is therefore
+	// dropped rather than imported unusable. Its lock is retained.
 	event := &common.HeartbeatReceivedEvent{
 		FromNode: "node2",
 		CoordinatorSnapshot: &common.CoordinatorSnapshot{
 			CoordinatorState: common.CoordinatorState_Closing,
-			Locks:            []*grapher.StateLock{lock},
-			OutputStates:     []*statevisibilitytracker.OutputState{outputState},
+			StateSnapshot: &prototk.StateSnapshot{
+				States: []*prototk.SnapshotState{{State: &prototk.EndorsableState{Id: stateID.String()}, AllowedNodes: []string{"node1"}}},
+				Locks:  []*prototk.SnapshotStateLock{{StateId: stateID.String(), Type: prototk.SnapshotStateLock_CREATE, ConfirmedAtBlock: &confirmedAtBlock}},
+			},
 		},
 	}
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
 	assert.Equal(t, State_Active, c.GetCurrentState())
 	assert.NotEmpty(t, c.signingIdentity.value, "OnTransitionTo Active must set signing identity")
 	assert.Equal(t, "node1", c.currentActiveCoordinator, "OnTransitionTo Active must set currentActiveCoordinator to self")
-	// action_ImportStatesAndLocks ran: the grapher must now hold the imported state and lock.
+	// action_ImportStatesAndLocks ran: the un-labelled state was dropped, but its lock is retained.
 	exported, err := c.grapher.ExportStatesAndLocks(ctx, "node1")
 	require.NoError(t, err)
-	assert.Len(t, exported.OutputState, 1, "imported output state must be visible to node1")
-	assert.Len(t, exported.LockedState, 1, "imported confirmed lock must be present in grapher")
+	assert.Empty(t, exported.GetStates(), "an un-labelled state must be dropped, not imported unusable")
+	assert.Len(t, exported.GetLocks(), 1, "imported confirmed lock must be retained even when its state is dropped")
+	// The dropped state is therefore not offered to ahead-of-chain queries either.
+	droppedCandidates, _ := c.grapher.SnapshotView(ctx, "node1")
+	assert.Empty(t, droppedCandidates, "a dropped state must not be queryable")
 }
 
 func TestCoordinator_WhenPreparedReceivesClosingHeartbeat_ConfirmedTransactionsInSnapshot_CleanedUp(t *testing.T) {
@@ -1069,14 +1070,13 @@ func TestCoordinator_WhenPreparedReceivesClosingHeartbeat_ConfirmedTransactionsI
 	confirmedTxID := uuid.New()
 	confirmedTx.EXPECT().GetID().Return(confirmedTxID).Maybe()
 	confirmedTx.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
-	confirmedTx.EXPECT().GetSnapshot(mock.Anything).Return(&common.SnapshotPooledTransaction{ID: confirmedTxID}, nil, nil, nil).Maybe()
+	confirmedTx.EXPECT().GetSnapshot(mock.Anything).Return(&engineProto.SnapshotPooledTransaction{Id: confirmedTxID.String()}, nil, nil, nil).Maybe()
 
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Prepared).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Prepared).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2").
 		PooledTransactions(confirmedTx).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 
 	event := &common.HeartbeatReceivedEvent{
 		FromNode: "node2",
@@ -1265,9 +1265,13 @@ func TestCoordinator_WhenPrepared_TransactionsDelegated_BlockHeightToleranceExce
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
@@ -1280,12 +1284,11 @@ func TestCoordinator_WhenPrepared_TransactionStateTransition_ToFinal_CleansUpAnd
 	txID := uuid.New()
 	txFinal.EXPECT().GetID().Return(txID).Maybe()
 	txFinal.EXPECT().GetCurrentState().Return(transaction.State_Final).Maybe()
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Prepared).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Prepared).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2").
 		Transactions(txFinal).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 1, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
@@ -1295,25 +1298,6 @@ func TestCoordinator_WhenPrepared_TransactionStateTransition_ToFinal_CleansUpAnd
 	assert.Empty(t, c.transactionsByID, "action_CleanUpTransaction must remove the finalised transaction")
 }
 
-func TestCoordinator_WhenPrepared_TransactionStateTransition_ToPooled_AddsToPool(t *testing.T) {
-	ctx := t.Context()
-	tx := coordinatortransactionmocks.NewCoordinatorTransaction(t)
-	txID := uuid.New()
-	tx.EXPECT().GetID().Return(txID).Maybe()
-	tx.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
-	c, _ := NewCoordinatorBuilderForTesting(t, State_Prepared).
-		NodeName("node1").
-		CurrentActiveCoordinator("node2").
-		Transactions(tx).
-		Build()
-	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
-		TransactionID: txID,
-		ToState:       transaction.State_Pooled,
-	}))
-	assert.Equal(t, State_Prepared, c.GetCurrentState())
-	assert.Contains(t, c.pooledTransactions, tx, "action_PoolTransaction must add the transaction to the pool")
-}
-
 func TestCoordinator_WhenPreparedTransitionsToActive_RefreshesSigningIdentityAndSelectsPooledTransactions(t *testing.T) {
 	ctx := t.Context()
 	pooledTx := coordinatortransactionmocks.NewCoordinatorTransaction(t)
@@ -1321,7 +1305,7 @@ func TestCoordinator_WhenPreparedTransitionsToActive_RefreshesSigningIdentityAnd
 	pooledTx.EXPECT().GetID().Return(pooledTxID).Maybe()
 	pooledTx.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
 	// action_SendHeartbeat (OnTransitionTo Active) builds the payload by calling GetSnapshot on each transaction.
-	pooledTx.EXPECT().GetSnapshot(mock.Anything).Return(&common.SnapshotPooledTransaction{ID: pooledTxID}, nil, nil, nil).Maybe()
+	pooledTx.EXPECT().GetSnapshot(mock.Anything).Return(&engineProto.SnapshotPooledTransaction{Id: pooledTxID.String()}, nil, nil, nil).Maybe()
 	pooledTx.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.SelectedEvent")).Return(nil).Once()
 
 	c, _ := NewCoordinatorBuilderForTesting(t, State_Prepared).
@@ -1365,7 +1349,7 @@ func TestCoordinator_WhenPrepared_EndorsementRequestReceived_HigherPriority_Infl
 		CoordinatorPriorityList("node1", "node2", "node3").
 		Transactions(tx).
 		Build()
-	c.inFlightTxns[txID] = tx // mark as unconfirmed dispatched
+	c.inFlightTxns[txID] = struct{}{} // mark as unconfirmed dispatched
 
 	event := newEndorsementEventForStateMachineTest(t, "node1", mocks, true)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
@@ -1405,9 +1389,8 @@ func TestCoordinator_WhenPrepared_EndorsementRequestReceived_LowerPriority_Rejec
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR,
-		int64(0), int64(0), int64(0),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-lp-test", "ik-lp-test",
+			engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR, int64(0), int64(0), int64(0)),
 	).Return(nil)
 
 	event := newLowerPriorityEndorsementEvent(t, "node3", mocks, true)
@@ -1430,8 +1413,8 @@ func TestCoordinator_WhenPrepared_EndorsementRequestReceived_BlockHeightToleranc
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node1", mocks) // higher priority — rejected before priority check
@@ -1470,9 +1453,8 @@ func TestCoordinator_WhenPrepared_EndorsementRequestReceived_PrivateStateDataPen
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -1522,6 +1504,42 @@ func TestCoordinator_WhenActive_HeartbeatInterval_WithInflight_SendsHeartbeatAnd
 	assert.True(t, mocks.SentMessageRecorder.HasSentHeartbeat(), "action_SendHeartbeat must fire in Active HeartbeatInterval")
 }
 
+func TestCoordinator_WhenActive_HeartbeatInterval_ReportsConfirmedTransactionReleasedOnThatTick(t *testing.T) {
+	ctx := t.Context()
+	tx := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txID := uuid.New()
+	state := transaction.State_Confirmed
+	tx.EXPECT().GetID().Return(txID).Maybe()
+	tx.EXPECT().GetOriginatorNode().Return("node2").Maybe()
+	tx.EXPECT().GetCurrentState().RunAndReturn(func() transaction.State { return state }).Maybe()
+	tx.EXPECT().GetSnapshot(mock.Anything).RunAndReturn(func(context.Context) (*engineProto.SnapshotPooledTransaction, *engineProto.SnapshotDispatchedTransaction, *engineProto.SnapshotConfirmedTransaction, *engineProto.SnapshotRevertedTransaction) {
+		if state == transaction.State_Confirmed {
+			return nil, nil, &engineProto.SnapshotConfirmedTransaction{Id: txID.String()}, nil
+		}
+		return nil, nil, nil, nil
+	}).Maybe()
+	// This tick ends the transaction's finalizing grace period
+	tx.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*common.HeartbeatIntervalEvent")).
+		Run(func(context.Context, common.Event) { state = transaction.State_Final }).
+		Return(nil).Once()
+
+	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active).
+		NodeName("node1").
+		CurrentActiveCoordinator("node1").
+		EndorserCandidates("node2").
+		CoordinatorSelectionMode(prototk.ContractConfig_COORDINATOR_ENDORSER).
+		Transactions(tx).
+		WithMockTransportWriter().
+		Build()
+	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node2", mock.MatchedBy(func(msg *engineProto.CoordinatorHeartbeatNotification) bool {
+		confirmed := msg.GetCoordinatorSnapshot().GetConfirmedTransactions()
+		return len(confirmed) == 1 && confirmed[0].Id == txID.String()
+	})).Return(nil).Once()
+
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.HeartbeatIntervalEvent{}))
+	assert.Equal(t, transaction.State_Final, state)
+}
+
 func TestCoordinator_WhenActive_HigherPriorityHeartbeat_WithUnconfirmedDispatchedTx_CleansUpPooledAndTransitionsToClosingFlush(t *testing.T) {
 	ctx := t.Context()
 	pooledTx := coordinatortransactionmocks.NewCoordinatorTransaction(t)
@@ -1530,7 +1548,7 @@ func TestCoordinator_WhenActive_HigherPriorityHeartbeat_WithUnconfirmedDispatche
 	pooledTx.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
 	dispatchedTx, _ := newDispatchedTxMock(t)
 
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node3"). // node3 is lower priority than node1
 		CurrentActiveCoordinator("node3").
 		EndorserCandidates("node1", "node2", "node3").
@@ -1539,7 +1557,6 @@ func TestCoordinator_WhenActive_HigherPriorityHeartbeat_WithUnconfirmedDispatche
 		Transactions(dispatchedTx).
 		CoordinatorPriorityList("node1", "node2", "node3").
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 2, len(c.transactionsByID), "pooled and dispatched txns must be registered before event")
 	// node1 sends an Active heartbeat while node3 is coordinating → preemption
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.HeartbeatReceivedEvent{
@@ -1560,7 +1577,7 @@ func TestCoordinator_WhenActive_HigherPriorityHeartbeat_CleansUpPooledAndTransit
 	pooledTx.EXPECT().GetID().Return(pooledTxID).Maybe()
 	pooledTx.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
 
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node3"). // node3 is lower priority than node1
 		CurrentActiveCoordinator("node3").
 		EndorserCandidates("node1", "node2", "node3").
@@ -1568,7 +1585,6 @@ func TestCoordinator_WhenActive_HigherPriorityHeartbeat_CleansUpPooledAndTransit
 		PooledTransactions(pooledTx).
 		CoordinatorPriorityList("node1", "node2", "node3").
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 1, len(c.transactionsByID), "pooled tx must be registered before event")
 	// node1 sends an Active heartbeat while node3 is coordinating → preemption
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.HeartbeatReceivedEvent{
@@ -1662,86 +1678,202 @@ func TestCoordinator_WhenActive_TransactionsDelegated_BlockHeightToleranceExceed
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
 	assert.Equal(t, State_Active, c.GetCurrentState())
 }
 
-func TestCoordinator_WhenActive_TransactionStateTransition_DispatchedToPooled_WithAssembling_CancelsAssembling(t *testing.T) {
+func TestCoordinator_WhenActive_GrapherLocksReset_WithAssembling_CancelsAssembling(t *testing.T) {
 	ctx := t.Context()
 	txAssembling := coordinatortransactionmocks.NewCoordinatorTransaction(t)
 	txAssemblingID := uuid.New()
 	txAssembling.EXPECT().GetID().Return(txAssemblingID).Maybe()
 	txAssembling.EXPECT().GetCurrentState().Return(transaction.State_Assembling).Maybe()
-	// action_cancelCurrentlyAssemblingTransaction sends AssembleCancelledEvent to the assembling tx.
 	txAssembling.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.AssembleCancelledEvent")).Return(nil).Once()
+
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
+		NodeName("node1").
+		CurrentActiveCoordinator("node1").
+		Transactions(txAssembling).
+		AssemblingTransaction(txAssemblingID).
+		Build()
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.GrapherLocksResetEvent{TransactionID: uuid.New()}))
+	assert.Equal(t, State_Active, c.GetCurrentState())
+}
+
+func TestCoordinator_WhenActive_TransactionStateTransition_DispatchedToPooled_DoesNotCancelAssembling(t *testing.T) {
+	ctx := t.Context()
+	txAssembling := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txAssemblingID := uuid.New()
+	txAssembling.EXPECT().GetID().Return(txAssemblingID).Maybe()
+	txAssembling.EXPECT().GetCurrentState().Return(transaction.State_Assembling).Maybe()
 
 	txDispatched, txDispatchedID := newDispatchedTxMock(t)
 	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txAssembling, txDispatched).
+		AssemblingTransaction(txAssemblingID).
 		Build()
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txDispatchedID,
 		FromState:     transaction.State_Dispatched,
 		ToState:       transaction.State_Pooled,
 	}))
-	// action_cancelCurrentlyAssemblingTransaction fired — testify verifies the .Once() expectation.
-	// action_SelectTransaction is suppressed because guard_HasTransactionAssembling was still true.
-	assert.Equal(t, State_Active, c.GetCurrentState())
+	assert.True(t, c.assemblyInFlight)
+	assert.Equal(t, txAssemblingID, c.assemblingTxID)
 }
 
-func TestCoordinator_WhenActive_TransactionStateTransition_ToPooled_PoolsAndSelectsTransaction(t *testing.T) {
+func TestCoordinator_WhenActive_TransactionStateTransition_ToFinal_CleanUpResetsGrapherLocks_CancelsAssembling(t *testing.T) {
 	ctx := t.Context()
-	txReverting := coordinatortransactionmocks.NewCoordinatorTransaction(t)
-	txID := uuid.New()
-	txReverting.EXPECT().GetID().Return(txID).Maybe()
-	txReverting.EXPECT().GetCurrentState().Return(transaction.State_Dispatched).Maybe()
-	txReverting.EXPECT().GetSnapshot(mock.Anything).Return(nil, &common.SnapshotDispatchedTransaction{
-		SnapshotPooledTransaction: common.SnapshotPooledTransaction{ID: txID},
-	}, nil, nil).Maybe()
-	// action_NudgeDispatchLoop calls HasDispatchedPublicTransaction on each dispatched transaction.
-	txReverting.EXPECT().HasDispatchedPublicTransaction().Return(true).Maybe()
-	// action_SelectTransaction will call HandleEvent(SelectedEvent) after pooling.
-	txReverting.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.SelectedEvent")).Return(nil).Once()
+	txAssembling := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txAssemblingID := uuid.New()
+	txAssembling.EXPECT().GetID().Return(txAssemblingID).Maybe()
+	txAssembling.EXPECT().GetCurrentState().Return(transaction.State_Assembling).Maybe()
+	txAssembling.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.AssembleCancelledEvent")).Return(nil).Once()
+
+	txFinal := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txFinalID := uuid.New()
+	txFinal.EXPECT().GetID().Return(txFinalID).Maybe()
+	mockGrapher := graphermocks.NewGrapher(t)
+	mockGrapher.EXPECT().ForgetTransactionAndLocks(mock.Anything, txFinalID).Return(true).Once()
+
 	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
-		Transactions(txReverting).
+		Grapher(mockGrapher).
+		Transactions(txAssembling, txFinal).
+		AssemblingTransaction(txAssemblingID).
 		Build()
-	require.Equal(t, 0, len(c.pooledTransactions))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
-		TransactionID: txID,
+		TransactionID: txFinalID,
+		FromState:     transaction.State_Confirming_Dispatchable,
+		ToState:       transaction.State_Final,
+	}))
+	require.NoError(t, c.stateMachineEventLoop.DrainPendingEvents(ctx))
+	assert.NotContains(t, c.transactionsByID, txFinalID)
+}
+
+func TestCoordinator_WhenActive_TransactionStateTransition_ToFinal_CleanUpWithoutGrapherLocksReset_DoesNotCancelAssembling(t *testing.T) {
+	ctx := t.Context()
+	txAssembling := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txAssemblingID := uuid.New()
+	txAssembling.EXPECT().GetID().Return(txAssemblingID).Maybe()
+	txAssembling.EXPECT().GetCurrentState().Return(transaction.State_Assembling).Maybe()
+
+	txFinal := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txFinalID := uuid.New()
+	txFinal.EXPECT().GetID().Return(txFinalID).Maybe()
+	mockGrapher := graphermocks.NewGrapher(t)
+	mockGrapher.EXPECT().ForgetTransactionAndLocks(mock.Anything, txFinalID).Return(false).Once()
+
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
+		NodeName("node1").
+		CurrentActiveCoordinator("node1").
+		Grapher(mockGrapher).
+		Transactions(txAssembling, txFinal).
+		AssemblingTransaction(txAssemblingID).
+		Build()
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
+		TransactionID: txFinalID,
+		FromState:     transaction.State_Confirmed,
+		ToState:       transaction.State_Final,
+	}))
+	require.NoError(t, c.stateMachineEventLoop.DrainPendingEvents(ctx))
+	assert.True(t, c.assemblyInFlight)
+	assert.Equal(t, txAssemblingID, c.assemblingTxID)
+}
+
+func TestCoordinator_WhenActive_TransactionStateTransition_ToPooled_SelectsPooledTransaction(t *testing.T) {
+	ctx := t.Context()
+	// The transaction pooled itself as it transitioned; the coordinator only reacts to the event by selecting.
+	txPooled, txPooledID := newSelectableTxMock(t)
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
+		NodeName("node1").
+		CurrentActiveCoordinator("node1").
+		Transactions(txPooled).
+		PooledTransactions(txPooled).
+		Build()
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
+		TransactionID: txPooledID,
 		ToState:       transaction.State_Pooled,
 	}))
-	// action_PoolTransaction added it to pool; action_SelectTransaction immediately selected it.
 	assert.Equal(t, State_Active, c.GetCurrentState())
+	assert.True(t, c.assemblyInFlight)
+	assert.Equal(t, txPooledID, c.assemblingTxID)
+	assert.Empty(t, c.pooledTransactions)
 }
 
-func TestCoordinator_WhenActive_TransactionStateTransition_ToReadyForDispatch_QueuesForDispatch(t *testing.T) {
+func TestCoordinator_WhenActive_TransactionStateTransition_AssemblingToPooled_RepoolSelectsExactlyOnce(t *testing.T) {
 	ctx := t.Context()
-	txReady := coordinatortransactionmocks.NewCoordinatorTransaction(t)
-	txID := uuid.New()
-	txReady.EXPECT().GetID().Return(txID).Maybe()
-	txReady.EXPECT().GetCurrentState().Return(transaction.State_Ready_For_Dispatch).Maybe()
+
+	// The transaction that was occupying the single assembly slot has repooled (Assembling -> Pooled),
+	// putting itself at the BACK of the pool, so it must NOT be the one re-selected — hence no SelectedEvent
+	// expectation. If the repool caused a double-select it would be popped and this test would fail.
+	txRepool := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txRepoolID := uuid.New()
+	txRepool.EXPECT().GetID().Return(txRepoolID).Maybe()
+	txRepool.EXPECT().GetCurrentState().Return(transaction.State_Pooled).Maybe()
+
+	// A transaction already waiting at the front of the pool; this is the one that must be selected — once.
+	txPooled, txPooledID := newSelectableTxMock(t)
+
 	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
-		Transactions(txReady).
+		Transactions(txRepool, txPooled).
+		PooledTransactions(txPooled, txRepool).
+		AssemblingTransaction(txRepoolID).
 		Build()
-	require.Equal(t, 0, len(c.dispatchQueue))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
-		TransactionID: txID,
-		ToState:       transaction.State_Ready_For_Dispatch,
+		TransactionID: txRepoolID,
+		FromState:     transaction.State_Assembling,
+		ToState:       transaction.State_Pooled,
 	}))
-	// action_QueueTransactionForDispatch placed the tx on the dispatch channel.
+	// Exactly one selection: the slot-freed handler cleared the flag, then the trailing select handler
+	// popped the front of the pool (txPooled) once. txRepool sits at the back, unselected.
 	assert.Equal(t, State_Active, c.GetCurrentState())
-	assert.Equal(t, 1, len(c.dispatchQueue), "transaction must be queued for dispatch")
+	assert.True(t, c.assemblyInFlight, "slot must be re-occupied by the single selection")
+	assert.Equal(t, txPooledID, c.assemblingTxID, "the front-of-queue pooled tx must be the one selected")
+	assert.Equal(t, []transaction.CoordinatorTransaction{txRepool}, c.pooledTransactions, "repooled tx must remain waiting at the back of the pool")
+}
+
+func TestCoordinator_WhenActive_StalePooledEventForRevertedTransaction_SelectsNextPooledTransaction(t *testing.T) {
+	ctx := t.Context()
+
+	// Pooled and then reverted within one cascade, so it left the pool before the coordinator processes
+	// its queued transition to Pooled. It must never be selected.
+	txReverted := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txRevertedID := uuid.New()
+	txReverted.EXPECT().GetID().Return(txRevertedID).Maybe()
+	txReverted.EXPECT().GetCurrentState().Return(transaction.State_Reverted).Maybe()
+
+	txNext, txNextID := newSelectableTxMock(t)
+
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
+		NodeName("node1").
+		CurrentActiveCoordinator("node1").
+		Transactions(txReverted, txNext).
+		PooledTransactions(txNext).
+		Build()
+
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
+		TransactionID: txRevertedID,
+		FromState:     transaction.State_Endorsement_Gathering,
+		ToState:       transaction.State_Pooled,
+	}))
+
+	assert.True(t, c.assemblyInFlight)
+	assert.Equal(t, txNextID, c.assemblingTxID)
+	assert.Empty(t, c.pooledTransactions)
 }
 
 func TestCoordinator_WhenActive_TransactionStateTransition_ToFinal_CleansUpAndStaysActive(t *testing.T) {
@@ -1750,12 +1882,11 @@ func TestCoordinator_WhenActive_TransactionStateTransition_ToFinal_CleansUpAndSt
 	txID := uuid.New()
 	txFinal.EXPECT().GetID().Return(txID).Maybe()
 	txFinal.EXPECT().GetCurrentState().Return(transaction.State_Final).Maybe()
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txFinal).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 1, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
@@ -1771,12 +1902,11 @@ func TestCoordinator_WhenActive_TransactionStateTransition_ToEvicted_CleansUpAnd
 	txID := uuid.New()
 	txEvicted.EXPECT().GetID().Return(txID).Maybe()
 	txEvicted.EXPECT().GetCurrentState().Return(transaction.State_Evicted).Maybe()
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txEvicted).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 1, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
@@ -1815,7 +1945,7 @@ func TestCoordinator_WhenActiveAndEpochChangesWithSigningUsedAndOnlyPooledTxs_Ro
 		CurrentActiveCoordinator("node2").
 		CurrentBlockHeight(150). // effectiveBlockHeight is already updated by getAndRefreshBlockHeight
 		CoordinatorSelectionBlockRange(50).
-		SigningIdentityUsed(true). // a transaction retrieved the signing identity since the last rotation
+		SigningIdentityUsed(true). // a transaction was dispatched under the signing identity since the last rotation
 		PooledTransactions(pooledTx).
 		CoordinatorSelectionMode(prototk.ContractConfig_COORDINATOR_ENDORSER).
 		Build()
@@ -1828,7 +1958,7 @@ func TestCoordinator_WhenActiveAndEpochChangesWithSigningUsedAndOnlyPooledTxs_Ro
 	// action_NewSigningIdentity rotated the key in place
 	assert.NotEqual(t, prevIdentity, c.signingIdentity.value, "signing identity must be refreshed on epoch boundary when used")
 	// The pooled transaction stays in the pool: transaction selection is independent of key rotation.
-	// When it is eventually dispatched it will call getCoordinatorSigningIdentity and receive the new key.
+	// When it is eventually dispatched it is sent from the new key.
 	assert.Equal(t, 1, len(c.transactionsByID), "transaction must remain registered after in-place key rotation")
 	assert.Equal(t, 1, len(c.pooledTransactions), "pooled transaction stays in pool; selection is not triggered by key rotation")
 }
@@ -1876,7 +2006,7 @@ func TestCoordinator_WhenActive_EndorsementRequestReceived_HigherPriority_Unconf
 		CoordinatorPriorityList("node1", "node2").
 		Transactions(tx).
 		Build()
-	c.inFlightTxns[txID] = tx
+	c.inFlightTxns[txID] = struct{}{}
 
 	event := newEndorsementEventForStateMachineTest(t, "node1", mocks, true)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
@@ -1928,14 +2058,13 @@ func TestCoordinator_WhenActive_EndorsementRequestReceived_LowerPriority_Rejects
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR,
-		int64(0), int64(0), int64(0),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-lp-test", "ik-lp-test",
+			engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR, int64(0), int64(0), int64(0)),
 	).Return(nil)
 	// After rejecting a lower-priority sender, Active reasserts its coordinator status to all candidates.
-	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node1", mock.Anything, mock.Anything).Return(nil)
-	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node2", mock.Anything, mock.Anything).Return(nil)
-	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node3", mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node1", mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node2", mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, "node3", mock.Anything).Return(nil)
 
 	event := newLowerPriorityEndorsementEvent(t, "node3", mocks, true)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
@@ -1957,8 +2086,8 @@ func TestCoordinator_WhenActive_EndorsementRequestReceived_BlockHeightToleranceE
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node2", mocks)
@@ -1995,9 +2124,8 @@ func TestCoordinator_WhenActive_EndorsementRequestReceived_PrivateStateDataPendi
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -2113,9 +2241,13 @@ func TestCoordinator_WhenActiveFLush_TransactionsDelegated_BlockHeightToleranceE
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
@@ -2125,12 +2257,11 @@ func TestCoordinator_WhenActiveFLush_TransactionsDelegated_BlockHeightToleranceE
 func TestCoordinator_WhenActiveFLushCompletesAndStillCurrentCoordinator_TransitionsToActive(t *testing.T) {
 	ctx := t.Context()
 	txDispatched, txID := newDispatchedTxMock(t)
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txDispatched).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	event := &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
 		FromState:     transaction.State_Dispatched,
@@ -2141,13 +2272,40 @@ func TestCoordinator_WhenActiveFLushCompletesAndStillCurrentCoordinator_Transiti
 	assert.NotEmpty(t, c.signingIdentity.value, "OnTransitionTo Active must set signing identity")
 }
 
+func TestCoordinator_WhenActiveFLush_TransactionStateTransition_SelectsBeforeTransitioningToActive(t *testing.T) {
+	ctx := t.Context()
+	// The last dispatched tx finalising both drains the flush AND matches the transition-to-Active handler.
+	txDispatched, txDispatchedID := newDispatchedTxMock(t)
+
+	// Pooled work waiting with the slot free. The trailing select handler is positioned BEFORE the
+	// transition handler precisely because MatchAll stops at the first transition; this test locks that in.
+	txPooled, txPooledID := newSelectableTxMock(t)
+	// The transition to Active snapshots the coordinator state, which reads the selected tx.
+	txPooled.EXPECT().GetSnapshot(mock.Anything).Return(&engineProto.SnapshotPooledTransaction{Id: txPooledID.String()}, nil, nil, nil).Maybe()
+
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
+		NodeName("node1").
+		CurrentActiveCoordinator("node1").
+		Transactions(txDispatched, txPooled).
+		PooledTransactions(txPooled).
+		Build()
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
+		TransactionID: txDispatchedID,
+		FromState:     transaction.State_Dispatched,
+		ToState:       transaction.State_Final,
+	}))
+	// Select ran (pooled tx picked up) even though the same event transitioned us out of the flush state.
+	assert.Equal(t, State_Active, c.GetCurrentState())
+	assert.True(t, c.assemblyInFlight, "select handler must run before the transition-to-Active handler")
+	assert.Equal(t, txPooledID, c.assemblingTxID)
+}
+
 func TestCoordinator_WhenActiveFLush_TransactionStateTransition_DispatchedToPooled_WithAssembling_StaysActiveFLush(t *testing.T) {
 	ctx := t.Context()
 	txAssembling := coordinatortransactionmocks.NewCoordinatorTransaction(t)
 	txAssemblingID := uuid.New()
 	txAssembling.EXPECT().GetID().Return(txAssemblingID).Maybe()
 	txAssembling.EXPECT().GetCurrentState().Return(transaction.State_Assembling).Maybe()
-	txAssembling.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.AssembleCancelledEvent")).Return(nil).Once()
 
 	txDispatched1, txDispatched1ID := newDispatchedTxMock(t)
 	txDispatched2, _ := newDispatchedTxMock(t)
@@ -2155,6 +2313,7 @@ func TestCoordinator_WhenActiveFLush_TransactionStateTransition_DispatchedToPool
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txAssembling, txDispatched1, txDispatched2).
+		AssemblingTransaction(txAssemblingID).
 		Build()
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txDispatched1ID,
@@ -2165,38 +2324,34 @@ func TestCoordinator_WhenActiveFLush_TransactionStateTransition_DispatchedToPool
 	assert.Equal(t, State_Active_Flush, c.GetCurrentState())
 }
 
-func TestCoordinator_WhenActiveFLush_TransactionStateTransition_ToReadyForDispatch_QueuesAndStaysActiveFLush(t *testing.T) {
+func TestCoordinator_WhenActiveFLush_GrapherLocksReset_WithAssembling_CancelsAssembling(t *testing.T) {
 	ctx := t.Context()
+	txAssembling := coordinatortransactionmocks.NewCoordinatorTransaction(t)
+	txAssemblingID := uuid.New()
+	txAssembling.EXPECT().GetID().Return(txAssemblingID).Maybe()
+	txAssembling.EXPECT().GetCurrentState().Return(transaction.State_Assembling).Maybe()
+	txAssembling.EXPECT().HandleEvent(mock.Anything, mock.AnythingOfType("*transaction.AssembleCancelledEvent")).Return(nil).Once()
+
 	txDispatched, _ := newDispatchedTxMock(t)
-	txReady := coordinatortransactionmocks.NewCoordinatorTransaction(t)
-	txReadyID := uuid.New()
-	txReady.EXPECT().GetID().Return(txReadyID).Maybe()
-	txReady.EXPECT().GetCurrentState().Return(transaction.State_Ready_For_Dispatch).Maybe()
 	c, _ := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
-		Transactions(txDispatched, txReady).
+		Transactions(txAssembling, txDispatched).
+		AssemblingTransaction(txAssemblingID).
 		Build()
-	require.Equal(t, 0, len(c.dispatchQueue))
-	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
-		TransactionID: txReadyID,
-		ToState:       transaction.State_Ready_For_Dispatch,
-	}))
-	// txDispatched still in memory → stays Active_Flush; txReady was queued for dispatch.
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.GrapherLocksResetEvent{TransactionID: uuid.New()}))
 	assert.Equal(t, State_Active_Flush, c.GetCurrentState())
-	assert.Equal(t, 1, len(c.dispatchQueue), "action_QueueTransactionForDispatch must enqueue the transaction")
 }
 
 func TestCoordinator_WhenActiveFLush_TransactionStateTransition_ToEvicted_CleansUpAndStaysActiveFLush(t *testing.T) {
 	ctx := t.Context()
 	txDispatched1, txDispatched1ID := newDispatchedTxMock(t)
 	txDispatched2, _ := newDispatchedTxMock(t)
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txDispatched1, txDispatched2).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 2, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txDispatched1ID,
@@ -2211,12 +2366,11 @@ func TestCoordinator_WhenActiveFLush_TransactionStateTransition_ToFinal_WithMore
 	ctx := t.Context()
 	txDispatched1, txDispatched1ID := newDispatchedTxMock(t)
 	txDispatched2, _ := newDispatchedTxMock(t)
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Active_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node1").
 		Transactions(txDispatched1, txDispatched2).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 2, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txDispatched1ID,
@@ -2236,7 +2390,7 @@ func TestCoordinator_WhenActiveFLush_EndorsementRequestReceived_HigherPriority_T
 		CoordinatorPriorityList("node1", "node2").
 		Transactions(tx).
 		Build()
-	c.inFlightTxns[txID] = tx
+	c.inFlightTxns[txID] = struct{}{}
 
 	event := newEndorsementEventForStateMachineTest(t, "node1", mocks, true)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, event))
@@ -2271,9 +2425,8 @@ func TestCoordinator_WhenActiveFlush_EndorsementRequestReceived_LowerPriority_Re
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR,
-		int64(0), int64(0), int64(0),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-lp-test", "ik-lp-test",
+			engineProto.RejectionReason_ENDORSER_IS_ACTIVE_COORDINATOR, int64(0), int64(0), int64(0)),
 	).Return(nil)
 
 	event := newLowerPriorityEndorsementEvent(t, "node2", mocks, true)
@@ -2296,8 +2449,8 @@ func TestCoordinator_WhenActiveFLush_EndorsementRequestReceived_BlockHeightToler
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node2", mocks)
@@ -2334,9 +2487,8 @@ func TestCoordinator_WhenActiveFlush_EndorsementRequestReceived_PrivateStateData
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -2427,7 +2579,9 @@ func TestCoordinator_WhenClosingFlush_DelegatedTransactions_HigherPriority_Trans
 		Transactions(txDispatched).
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
-	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", "del-1", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationResponse) bool {
+		return msg.DelegationId == "del-1"
+	})).Return(nil)
 	mocks.TransportWriter.EXPECT().SendHandoverRequest(mock.Anything, "node2", mock.Anything).Return(nil)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
 		FromNode:     "originator-node",
@@ -2448,7 +2602,9 @@ func TestCoordinator_WhenClosingFlush_DelegatedTransactions_LowerPriority_Reject
 		Transactions(txDispatched).
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
-	mocks.TransportWriter.EXPECT().SendDelegationRejection(mock.Anything, "originator-node", "del-2", mock.Anything, "node1", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendDelegationRejection(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+		return msg.DelegationId == "del-2" && msg.ActiveCoordinator == "node1" && msg.RejectionReason == engineProto.RejectionReason_NOT_CURRENT_DELEGATE
+	})).Return(nil)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
 		FromNode:     "originator-node",
 		Originator:   "sender@originator-node",
@@ -2470,9 +2626,13 @@ func TestCoordinator_WhenClosingFlush_TransactionsDelegated_BlockHeightTolerance
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
@@ -2484,12 +2644,11 @@ func TestCoordinator_WhenClosingFlush_TransactionsDelegated_BlockHeightTolerance
 func TestCoordinator_WhenClosingFlushCompletesAndNotCurrentCoordinator_TransitionsToClosing(t *testing.T) {
 	ctx := t.Context()
 	txDispatched, txID := newDispatchedTxMock(t)
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Closing_Flush).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Closing_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2"). // another node is now current
 		Transactions(txDispatched).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	event := &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
 		FromState:     transaction.State_Dispatched,
@@ -2503,12 +2662,11 @@ func TestCoordinator_WhenClosingFlush_TransactionStateTransition_DispatchedToRet
 	ctx := t.Context()
 	txDispatched1, txDispatched1ID := newDispatchedTxMock(t)
 	txDispatched2, _ := newDispatchedTxMock(t)
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Closing_Flush).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Closing_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2").
 		Transactions(txDispatched1, txDispatched2).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 2, len(c.transactionsByID))
 	// From=Dispatched, To=Pooled is retryable (not Confirmed/Reverted) → action_CleanUpTransaction fires.
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
@@ -2525,12 +2683,11 @@ func TestCoordinator_WhenClosingFlush_TransactionStateTransition_ToFinal_WithMor
 	ctx := t.Context()
 	txDispatched1, txDispatched1ID := newDispatchedTxMock(t)
 	txDispatched2, _ := newDispatchedTxMock(t)
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Closing_Flush).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Closing_Flush).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2").
 		Transactions(txDispatched1, txDispatched2).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 2, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txDispatched1ID,
@@ -2551,7 +2708,6 @@ func TestCoordinator_WhenClosingFlushCompletesAndNotCurrentCoordinator_EnteringC
 		CoordinatorSelectionMode(prototk.ContractConfig_COORDINATOR_ENDORSER).
 		Transactions(txDispatched).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	// Finalising the last dispatched transaction triggers guard_FlushComplete = true
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
@@ -2590,8 +2746,8 @@ func TestCoordinator_WhenClosingFlush_EndorsementRequestReceived_BlockHeightTole
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node1", mocks)
@@ -2629,9 +2785,8 @@ func TestCoordinator_WhenClosingFlush_EndorsementRequestReceived_PrivateStateDat
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{
@@ -2788,7 +2943,9 @@ func TestCoordinator_WhenClosing_DelegationRequest_HigherPriorityThanCurrentActi
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
 	// action_ProcessDelegatedTransactions always sends an acknowledgment (even for empty transaction lists).
-	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", "del-1", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationResponse) bool {
+		return msg.DelegationId == "del-1"
+	})).Return(nil)
 	mocks.TransportWriter.EXPECT().SendHandoverRequest(mock.Anything, "node2", mock.Anything).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
@@ -2812,7 +2969,9 @@ func TestCoordinator_WhenClosing_DelegatedTransactions_LowerPriority_ActiveCoord
 		WithMockTransportWriter().
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
-	mocks.TransportWriter.EXPECT().SendDelegationRejection(mock.Anything, "originator-node", "del-3", mock.Anything, "node1", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	mocks.TransportWriter.EXPECT().SendDelegationRejection(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+		return msg.DelegationId == "del-3" && msg.ActiveCoordinator == "node1" && msg.RejectionReason == engineProto.RejectionReason_NOT_CURRENT_DELEGATE
+	})).Return(nil)
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
 		FromNode:     "originator-node",
 		Originator:   "sender@originator-node",
@@ -2822,7 +2981,7 @@ func TestCoordinator_WhenClosing_DelegatedTransactions_LowerPriority_ActiveCoord
 	assert.Equal(t, State_Closing, c.GetCurrentState())
 }
 
-func TestCoordinator_WhenClosing_DelegatedTransactions_LowerPriority_ActiveCoordinatorGone_TransitionsToActive(t *testing.T) {
+func TestCoordinator_WhenClosing_DelegatedTransactions_LowerPriority_ActiveCoordinatorGone_ProcessesAndTransitionsToActive(t *testing.T) {
 	ctx := t.Context()
 	c, mocks := NewCoordinatorBuilderForTesting(t, State_Closing).
 		NodeName("node3").
@@ -2830,17 +2989,46 @@ func TestCoordinator_WhenClosing_DelegatedTransactions_LowerPriority_ActiveCoord
 		CoordinatorPriorityList("node1", "node2", "node3").
 		HeartbeatIntervalsSinceLastReceive(6).
 		InactiveGracePeriod(5). // 6 > 5 → exceeded
+		WithMockTransportWriter().
 		Build()
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
+	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationResponse) bool {
+		return msg.DelegationId == "del-4"
+	})).Return(nil).Once()
+	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
 		FromNode:     "originator-node",
 		Originator:   "sender@originator-node",
 		DelegationID: "del-4",
 	}))
-	// GuardNot(IsHigherPriority) AND InactiveGraceExceeded → transitions to Active.
 	assert.Equal(t, State_Active, c.GetCurrentState())
 	assert.Equal(t, "node3", c.currentActiveCoordinator, "OnTransitionTo Active must set currentActiveCoordinator to self")
 	assert.NotEmpty(t, c.signingIdentity.value, "OnTransitionTo Active must call action_NewSigningIdentity")
+}
+
+func TestCoordinator_WhenClosing_DelegatedTransactions_HigherPriority_ActiveCoordinatorGone_ProcessesAndTransitionsToActive(t *testing.T) {
+	ctx := t.Context()
+	c, mocks := NewCoordinatorBuilderForTesting(t, State_Closing).
+		NodeName("node1").
+		CurrentActiveCoordinator("node2").
+		CoordinatorPriorityList("node1", "node2", "node3").
+		HeartbeatIntervalsSinceLastReceive(6).
+		InactiveGracePeriod(5). // 6 > 5 → exceeded
+		WithMockTransportWriter().
+		Build()
+	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(0))
+	mocks.TransportWriter.EXPECT().SendDelegationResponse(mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationResponse) bool {
+		return msg.DelegationId == "del-5"
+	})).Return(nil).Once()
+	mocks.TransportWriter.EXPECT().SendHeartbeat(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &TransactionsDelegatedEvent{
+		FromNode:     "originator-node",
+		Originator:   "sender@originator-node",
+		DelegationID: "del-5",
+	}))
+	// No handover election: there is no live coordinator to hand over.
+	assert.Equal(t, State_Active, c.GetCurrentState())
+	assert.Equal(t, "node1", c.currentActiveCoordinator)
 }
 
 func TestCoordinator_WhenClosing_TransactionsDelegated_BlockHeightToleranceExceeded_RejectsAndStaysClosing(t *testing.T) {
@@ -2856,9 +3044,13 @@ func TestCoordinator_WhenClosing_TransactionsDelegated_BlockHeightToleranceExcee
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendDelegationRejection(
-		mock.Anything, "originator-node", "del-bh-test",
-		engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE,
-		"", int64(0), int64(100), int64(10),
+		mock.Anything, "originator-node", mock.MatchedBy(func(msg *engineProto.DelegationRejection) bool {
+			return msg.DelegationId == "del-bh-test" &&
+				msg.RejectionReason == engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE &&
+				msg.OriginatorBlockHeight == int64(0) &&
+				msg.CoordinatorBlockHeight == int64(100) &&
+				msg.BlockHeightTolerance == int64(10)
+		}),
 	).Return(nil)
 
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, newDelegationBlockHeightExceedingEvent("originator-node")))
@@ -2873,12 +3065,11 @@ func TestCoordinator_WhenClosing_TransactionStateTransition_ToFinal_CleansUpAndS
 	txID := uuid.New()
 	txFinal.EXPECT().GetID().Return(txID).Maybe()
 	txFinal.EXPECT().GetCurrentState().Return(transaction.State_Final).Maybe()
-	c, mocks := NewCoordinatorBuilderForTesting(t, State_Closing).
+	c, _ := NewCoordinatorBuilderForTesting(t, State_Closing).
 		NodeName("node1").
 		CurrentActiveCoordinator("node2").
 		Transactions(txFinal).
 		Build()
-	mocks.DomainContext.On("ResetTransactions", mock.Anything).Return().Once()
 	require.Equal(t, 1, len(c.transactionsByID))
 	require.NoError(t, c.stateMachineEventLoop.ProcessEvent(ctx, &common.TransactionStateTransitionEvent[transaction.State]{
 		TransactionID: txID,
@@ -2916,8 +3107,8 @@ func TestCoordinator_WhenClosing_EndorsementRequestReceived_BlockHeightTolerance
 
 	mocks.EngineIntegration.EXPECT().GetBlockHeight(mock.Anything).Return(int64(100))
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), mock.Anything,
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-bh-test", "ik-bh-test",
+			engineProto.RejectionReason_BLOCK_HEIGHT_TOLERANCE, int64(0), int64(100), int64(10)),
 	).Return(nil)
 
 	event := newBlockHeightExceedingEndorsementEvent("node1", mocks)
@@ -2955,9 +3146,8 @@ func TestCoordinator_WhenClosing_EndorsementRequestReceived_PrivateStateDataPend
 	mocks.EngineIntegration.On("GetBlockHeight", mock.Anything).Return(int64(0))
 	mocks.EngineIntegration.On("CheckPendingPrivateStateData", mock.Anything, int64(90)).Return(false, nil)
 	mocks.TransportWriter.EXPECT().SendEndorsementRejection(
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-		mock.Anything, mock.Anything, mock.Anything, engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING,
-		int64(100), int64(0), int64(10),
+		mock.Anything, mock.Anything, matchEndorsementRejectionMsg("tx-1", "ik-1",
+			engineProto.RejectionReason_PRIVATE_STATE_DATA_PENDING, int64(100), int64(0), int64(10)),
 	).Return(nil)
 
 	event := &EndorsementRequestReceivedEvent{

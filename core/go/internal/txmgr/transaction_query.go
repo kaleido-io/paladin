@@ -31,7 +31,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/pldtypes"
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/query"
 	"github.com/google/uuid"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
 	"gorm.io/gorm"
 )
 
@@ -174,8 +174,7 @@ func (tm *txManager) QueryTransactions(ctx context.Context, jq *query.QueryJSON,
 		Query:       jq,
 		Finalize: func(q *gorm.DB) *gorm.DB {
 			if pending {
-				q = q.Joins("TransactionReceipt").
-					Where(`"TransactionReceipt"."transaction" IS NULL`)
+				q = q.Where(`"transactions"."completed" IS FALSE`)
 			}
 			return q
 		},
@@ -204,8 +203,7 @@ func (tm *txManager) QueryTransactionsResolved(ctx context.Context, jq *query.Qu
 				Preload("TransactionChainedDeps").
 				Joins("TransactionReceipt")
 			if pending {
-				q = q.Joins("TransactionReceipt").
-					Where(`"TransactionReceipt"."transaction" IS NULL`)
+				q = q.Where(`"transactions"."completed" IS FALSE`)
 			}
 			return q
 		},
@@ -234,7 +232,7 @@ func (tm *txManager) QueryTransactionsFullTx(ctx context.Context, jq *query.Quer
 				Joins("TransactionReceipt")
 
 			if pending {
-				q = q.Where(`"TransactionReceipt"."transaction" IS NULL`)
+				q = q.Where(`"transactions"."completed" IS FALSE`)
 			}
 			return q
 		},
@@ -267,8 +265,7 @@ func (tm *txManager) QueryTransactionsFullTx(ctx context.Context, jq *query.Quer
 
 func (tm *txManager) AddTransactionHistory(ctx context.Context, dbTX persistence.DBTX, txIDs []uuid.UUID, ptxs []*pldapi.TransactionFull) ([]*pldapi.TransactionFull, error) {
 	txhs := []*persistedTransactionHistory{}
-	err := dbTX.DB().Table("transaction_history").
-		WithContext(ctx).
+	err := dbTX.DB(ctx).Table("transaction_history").
 		Order(`"created" DESC`).
 		Where(`"tx_id" IN (?)`, txIDs).
 		Find(&txhs).
@@ -295,8 +292,7 @@ func (tm *txManager) AddTransactionHistory(ctx context.Context, dbTX persistence
 
 func (tm *txManager) AddSequencerActivity(ctx context.Context, dbTX persistence.DBTX, txIDs []uuid.UUID, ptxs []*pldapi.TransactionFull) ([]*pldapi.TransactionFull, error) {
 	txsas := []*seqcommon.DBSequencingActivity{}
-	err := dbTX.DB().Table("sequencer_activities").
-		WithContext(ctx).
+	err := dbTX.DB(ctx).Table("sequencer_activities").
 		Order(`"timestamp" DESC`).
 		Where(`"transaction_id" IN (?)`, txIDs).
 		Find(&txsas).
@@ -427,8 +423,7 @@ func (tm *txManager) GetTransactionByIdempotencyKey(ctx context.Context, idempot
 func (tm *txManager) getTransactionDependenciesWithinTX(ctx context.Context, id uuid.UUID, dbTX persistence.DBTX) (*pldapi.TransactionDependencies, error) {
 	ctx = log.WithComponent(ctx, "txmanager")
 	var persistedDeps []*transactionDep
-	err := dbTX.DB().
-		WithContext(ctx).
+	err := dbTX.DB(ctx).
 		Table(`transaction_deps`).
 		Where(`"transaction" = ?`, id).
 		Or("depends_on = ?", id).

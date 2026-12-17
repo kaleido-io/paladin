@@ -38,7 +38,7 @@ func guard_HasSigner(_ context.Context, txn *coordinatorTransaction) bool {
 // the signing identity nonce will provide ordering guarantees.
 func (t *coordinatorTransaction) updateSigningIdentity(ctx context.Context) {
 	if t.pt.PostAssembly != nil && t.submitterSelection == prototk.ContractConfig_SUBMITTER_COORDINATOR {
-		for _, endorsement := range t.pt.PostAssembly.Endorsements {
+		for _, endorsement := range t.pt.PostAssembly.CollectedEndorsements {
 			for _, constraint := range endorsement.Constraints {
 				if constraint == prototk.AttestationResult_ENDORSER_MUST_SUBMIT {
 					t.pt.Signer = endorsement.Verifier.Lookup
@@ -84,23 +84,7 @@ func (t *coordinatorTransaction) hasDependenciesNotReady(ctx context.Context) bo
 	return false
 }
 
-func (t *coordinatorTransaction) traceDispatch(ctx context.Context) {
-	// Log transaction signatures
-	for _, signature := range t.pt.PostAssembly.Signatures {
-		log.L(ctx).Tracef("Transaction %s has signature %+v", t.pt.ID.String(), signature)
-	}
-
-	// Log transaction endorsements
-	for _, endorsement := range t.pt.PostAssembly.Endorsements {
-		log.L(ctx).Tracef("Transaction %s has endorsement %+v", t.pt.ID.String(), endorsement)
-	}
-}
-
 func (t *coordinatorTransaction) notifyDependentsOfReadiness(ctx context.Context) error {
-	if log.IsTraceEnabled() {
-		t.traceDispatch(ctx)
-	}
-
 	//this function is called when the transaction enters the ready for dispatch state
 	// and we have a duty to inform all the transactions that are dependent on us that we are ready in case they are otherwise ready and are blocked waiting for us
 	for _, dependentId := range append(t.grapher.GetDependents(ctx, t.pt.ID), t.dependencyTracker.GetChainedDeps().GetDependents(ctx, t.pt.ID)...) {
@@ -116,24 +100,14 @@ func (t *coordinatorTransaction) notifyDependentsOfReadiness(ctx context.Context
 	return nil
 }
 
-func action_AllocateSigningIdentity(ctx context.Context, txn *coordinatorTransaction, _ common.Event) error {
-	// Make sure we have a signer identity allocated if no endorsement constraint has defined one
-	if txn.pt.Signer == "" {
-		txn.allocateSigningIdentity(ctx)
+// An endorsement constraint takes precedence over the domain's fixed signing identity. With neither, the signer
+// stays unset, as nothing has constrained who signs.
+func action_ApplyFixedSigningIdentity(ctx context.Context, txn *coordinatorTransaction, _ common.Event) error {
+	if txn.pt.Signer == "" && txn.domainSigningIdentity != "" {
+		log.L(ctx).Debugf("Domain has a fixed signing identity for TX %s - using that", txn.pt.ID.String())
+		txn.pt.Signer = txn.domainSigningIdentity
 	}
 	return nil
-}
-
-func (t *coordinatorTransaction) allocateSigningIdentity(ctx context.Context) {
-	// Use the coordinator signing identity unless Paladin config asserts something specific to use
-	if t.domainSigningIdentity != "" {
-		log.L(ctx).Debugf("Domain has a fixed signing identity for TX %s - using that", t.pt.ID.String())
-		t.pt.Signer = t.domainSigningIdentity
-		return
-	}
-
-	log.L(ctx).Debugf("No fixed or endorsement-specific signing identity for TX %s - allocating a dynamic signing identity", t.pt.ID.String())
-	t.pt.Signer = t.getCoordinatorSigningIdentity()
 }
 
 func action_NotifyDependentsOfReadiness(ctx context.Context, txn *coordinatorTransaction, _ common.Event) error {

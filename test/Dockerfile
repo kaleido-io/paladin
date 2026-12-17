@@ -1,5 +1,5 @@
 # Stage 1: Compile Solidity contracts to generate ABI artefacts
-FROM node:20-bookworm-slim AS solidity-builder
+FROM node:26-bookworm-slim AS solidity-builder
 WORKDIR /workspace
 COPY solidity/package.json solidity/package-lock.json solidity/
 COPY solidity/contracts solidity/contracts
@@ -8,7 +8,7 @@ COPY solidity/tsconfig.json solidity/
 RUN cd solidity && npm ci && npm run compile
 
 # Stage 2: Build the pldtest binary
-FROM golang:1.25-bookworm AS go-builder
+FROM golang:1.26-bookworm AS go-builder
 WORKDIR /workspace
 
 COPY go.work go.work.sum ./

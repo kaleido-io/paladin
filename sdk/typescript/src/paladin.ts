@@ -35,6 +35,7 @@ import {
   ITransactionReceiptListener,
   ITransactionStates,
   IWalletInfo,
+  IZetoDomainReceipt,
   JsonRpcResult,
   Logger,
   PaladinConfig,
@@ -592,7 +593,9 @@ export default class PaladinClient {
 
     getDomainReceipt: async (domain: string, txID: string) => {
       const res = await this.post<
-        JsonRpcResult<INotoDomainReceipt | IPenteDomainReceipt>
+        JsonRpcResult<
+          INotoDomainReceipt | IPenteDomainReceipt | IZetoDomainReceipt
+        >
       >("ptx_getDomainReceipt", [domain, txID], {
         validateStatus: (status) => status < 300 || status === 404,
       });
@@ -1109,14 +1112,37 @@ export default class PaladinClient {
       return res.data.result;
     },
 
+  /**
+   * @deprecated Use transport.queryPeers instead
+   */
     peers: async () => {
       const res = await this.post<JsonRpcResult<any[]>>("transport_peers", []);
       return res.data.result;
     },
 
+    queryPeers: async (query: IQuery) => {
+      const res = await this.post<JsonRpcResult<any[]>>(
+        "transport_queryPeers",
+        [query]
+      );
+      return res.data.result;
+    },
+
+    /**
+   * @deprecated Use transport.getPeer instead
+   */
     peerInfo: async (nodeName: string) => {
       const res = await this.post<JsonRpcResult<any>>(
         "transport_peerInfo",
+        [nodeName],
+        { validateStatus: (status) => status < 300 || status === 404 }
+      );
+      return res.status === 404 ? undefined : res.data.result;
+    },
+
+    getPeer: async (nodeName: string) => {
+      const res = await this.post<JsonRpcResult<any>>(
+        "transport_getPeer",
         [nodeName],
         { validateStatus: (status) => status < 300 || status === 404 }
       );

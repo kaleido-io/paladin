@@ -36,7 +36,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/test/internal/contracts"
 	"github.com/LFDT-Paladin/paladin/test/internal/util"
 	"github.com/google/uuid"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -99,6 +99,15 @@ func (m *mergedSubscription) LocalID() uuid.UUID { return m.id }
 
 func (m *mergedSubscription) Notifications() chan rpcclient.RPCSubscriptionNotification {
 	return m.notifications
+}
+
+func (m *mergedSubscription) Err() rpcclient.ErrorRPC {
+	for _, s := range m.subs {
+		if err := s.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *mergedSubscription) Unsubscribe(ctx context.Context) rpcclient.ErrorRPC {

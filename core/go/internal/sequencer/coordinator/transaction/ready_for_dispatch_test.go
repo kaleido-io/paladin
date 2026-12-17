@@ -19,7 +19,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/LFDT-Paladin/paladin/common/go/pkg/log"
 	"github.com/LFDT-Paladin/paladin/core/internal/components"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/common"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/coordinator/dependencytracker"
@@ -37,7 +36,8 @@ func Test_action_UpdateSigningIdentity_CallsUpdateSigningIdentity(t *testing.T) 
 	ctx := t.Context()
 	txn, _ := NewTransactionBuilderForTesting(t, State_Assembling).
 		PostAssembly(&components.TransactionPostAssembly{
-			Endorsements: []*prototk.AttestationResult{
+			AssembleResponse: &prototk.TransactionPostAssembly{},
+			CollectedEndorsements: []*prototk.AttestationResult{
 				{
 					Verifier:    &prototk.ResolvedVerifier{Lookup: "signer1"},
 					Constraints: []prototk.AttestationResult_AttestationConstraint{prototk.AttestationResult_ENDORSER_MUST_SUBMIT},
@@ -66,7 +66,8 @@ func Test_updateSigningIdentity_NoPostAssembly(t *testing.T) {
 func Test_updateSigningIdentity_NoEndorsements(t *testing.T) {
 	txn, _ := NewTransactionBuilderForTesting(t, State_Endorsement_Gathering).
 		PostAssembly(&components.TransactionPostAssembly{
-			Endorsements: []*prototk.AttestationResult{},
+			AssembleResponse:      &prototk.TransactionPostAssembly{},
+			CollectedEndorsements: []*prototk.AttestationResult{},
 		}).
 		SubmitterSelection(prototk.ContractConfig_SUBMITTER_COORDINATOR).
 		Build()
@@ -81,7 +82,8 @@ func Test_updateSigningIdentity_EndorsementWithConstraint(t *testing.T) {
 
 	txn, _ := NewTransactionBuilderForTesting(t, State_Endorsement_Gathering).
 		PostAssembly(&components.TransactionPostAssembly{
-			Endorsements: []*prototk.AttestationResult{
+			AssembleResponse: &prototk.TransactionPostAssembly{},
+			CollectedEndorsements: []*prototk.AttestationResult{
 				{
 					Verifier: &prototk.ResolvedVerifier{
 						Lookup: verifierLookup,
@@ -103,7 +105,8 @@ func Test_updateSigningIdentity_EndorsementWithConstraint(t *testing.T) {
 func Test_updateSigningIdentity_EndorsementWithoutConstraint(t *testing.T) {
 	txn, _ := NewTransactionBuilderForTesting(t, State_Endorsement_Gathering).
 		PostAssembly(&components.TransactionPostAssembly{
-			Endorsements: []*prototk.AttestationResult{
+			AssembleResponse: &prototk.TransactionPostAssembly{},
+			CollectedEndorsements: []*prototk.AttestationResult{
 				{
 					Verifier:    &prototk.ResolvedVerifier{Lookup: "verifier1"},
 					Constraints: []prototk.AttestationResult_AttestationConstraint{},
@@ -121,7 +124,8 @@ func Test_updateSigningIdentity_EndorsementWithoutConstraint(t *testing.T) {
 func Test_updateSigningIdentity_NonCoordinatorSubmitter(t *testing.T) {
 	txn, _ := NewTransactionBuilderForTesting(t, State_Endorsement_Gathering).
 		PostAssembly(&components.TransactionPostAssembly{
-			Endorsements: []*prototk.AttestationResult{
+			AssembleResponse: &prototk.TransactionPostAssembly{},
+			CollectedEndorsements: []*prototk.AttestationResult{
 				{
 					Verifier: &prototk.ResolvedVerifier{
 						Lookup: "verifier1",
@@ -217,32 +221,6 @@ func Test_hasDependenciesNotReady_DependencyReady(t *testing.T) {
 	assert.False(t, txn2.hasDependenciesNotReady(ctx))
 }
 
-func Test_traceDispatch_WithPostAssembly(t *testing.T) {
-	ctx := t.Context()
-
-	txn, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
-		PostAssembly(&components.TransactionPostAssembly{
-			Signatures: []*prototk.AttestationResult{
-				{
-					Verifier: &prototk.ResolvedVerifier{
-						Lookup: "verifier1",
-					},
-				},
-			},
-			Endorsements: []*prototk.AttestationResult{
-				{
-					Verifier: &prototk.ResolvedVerifier{
-						Lookup: "verifier2",
-					},
-				},
-			},
-		}).
-		Build()
-
-	// Should not panic
-	txn.traceDispatch(ctx)
-}
-
 func Test_notifyDependentsOfReadiness_NoDependents(t *testing.T) {
 	ctx := t.Context()
 
@@ -304,42 +282,6 @@ func Test_notifyDependentsOfReadiness_DependentInMemory(t *testing.T) {
 		"DependencyReadyEvent should transition txn2 from State_Blocked to State_Confirming_Dispatchable")
 }
 
-func Test_notifyDependentsOfReadiness_WithTraceEnabled(t *testing.T) {
-	ctx := t.Context()
-
-	// Enable trace logging to cover the traceDispatch path
-	log.EnsureInit()
-	originalLevel := log.GetLevel()
-	log.SetLevel("trace")
-	defer log.SetLevel(originalLevel)
-
-	mockGrapher := graphermocks.NewGrapher(t)
-	txn1, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
-		Grapher(mockGrapher).
-		PostAssembly(&components.TransactionPostAssembly{
-			Signatures: []*prototk.AttestationResult{
-				{
-					Verifier: &prototk.ResolvedVerifier{
-						Lookup: "verifier1",
-					},
-				},
-			},
-			Endorsements: []*prototk.AttestationResult{
-				{
-					Verifier: &prototk.ResolvedVerifier{
-						Lookup: "verifier2",
-					},
-				},
-			},
-		}).
-		Build()
-
-	mockGrapher.EXPECT().GetDependents(mock.Anything, txn1.pt.ID).Return(nil)
-
-	err := txn1.notifyDependentsOfReadiness(ctx)
-	require.NoError(t, err)
-}
-
 func Test_notifyDependentsOfReadiness_DependentHandleEventError(t *testing.T) {
 	ctx := t.Context()
 
@@ -358,7 +300,7 @@ func Test_notifyDependentsOfReadiness_DependentHandleEventError(t *testing.T) {
 
 	txn1, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
 		Grapher(mockGrapher).
-		PreAssembly(&components.TransactionPreAssembly{}).
+		PreAssembly(&prototk.TransactionPreAssembly{}).
 		Build()
 
 	mockGrapher.EXPECT().GetDependents(mock.Anything, txn1.pt.ID).Return([]uuid.UUID{dependentTxn.pt.ID})
@@ -376,52 +318,39 @@ func Test_notifyDependentsOfReadiness_DependentHandleEventError(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func Test_allocateSigningIdentity_WithDomainSigningIdentity(t *testing.T) {
+func Test_action_ApplyFixedSigningIdentity_WithDomainSigningIdentity(t *testing.T) {
 	ctx := t.Context()
 
 	txn, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
 		DomainSigningIdentity("domain-signer").
 		Build()
 
-	txn.allocateSigningIdentity(ctx)
-
+	err := action_ApplyFixedSigningIdentity(ctx, txn, nil)
+	require.NoError(t, err)
 	assert.Equal(t, "domain-signer", txn.pt.Signer)
 }
 
-func Test_allocateSigningIdentity_WithoutDomainSigningIdentity(t *testing.T) {
-	ctx := t.Context()
-
-	txn, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
-		CoordinatorSigningIdentity("coordinator-signer").
-		Build()
-
-	txn.allocateSigningIdentity(ctx)
-
-	assert.Equal(t, "coordinator-signer", txn.pt.Signer)
-}
-
-func Test_action_AllocateSigningIdentity_WithExistingSigner(t *testing.T) {
+func Test_action_ApplyFixedSigningIdentity_WithExistingSigner(t *testing.T) {
 	ctx := t.Context()
 
 	txn, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
 		Signer("existing-signer").
+		DomainSigningIdentity("domain-signer").
 		Build()
 
-	err := action_AllocateSigningIdentity(ctx, txn, nil)
+	err := action_ApplyFixedSigningIdentity(ctx, txn, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "existing-signer", txn.pt.Signer)
 }
 
-func Test_action_AllocateSigningIdentity_WithoutSigner(t *testing.T) {
+func Test_action_ApplyFixedSigningIdentity_Unconstrained_LeavesSignerUnset(t *testing.T) {
 	ctx := t.Context()
 
-	txn, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).
-		CoordinatorSigningIdentity("coordinator-signer").
-		Build()
+	txn, _ := NewTransactionBuilderForTesting(t, State_Ready_For_Dispatch).Build()
 
-	err := action_AllocateSigningIdentity(ctx, txn, nil)
+	err := action_ApplyFixedSigningIdentity(ctx, txn, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "coordinator-signer", txn.pt.Signer)
+	assert.Empty(t, txn.pt.Signer)
 }
 
 func TestDependsOn_HasDependenciesNotReady_BlockedByDep(t *testing.T) {

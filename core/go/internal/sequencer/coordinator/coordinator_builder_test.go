@@ -36,6 +36,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/core/pkg/persistence/mockpersistence"
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/pldtypes"
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/prototk"
+	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/mock"
 )
@@ -48,6 +49,7 @@ type CoordinatorBuilderForTesting struct {
 	currentEffectiveBlockHeight              *uint64
 	transactions                             []transaction.CoordinatorTransaction
 	pooledTransactions                       []transaction.CoordinatorTransaction
+	assemblingTxID                           *uuid.UUID
 	heartbeatsUntilClosingGracePeriodExpires *int
 	metrics                                  metrics.DistributedSequencerMetrics
 	sequencerConfig                          *pldconf.SequencerConfig
@@ -63,6 +65,7 @@ type CoordinatorBuilderForTesting struct {
 	useMockClock                             bool
 	grapher                                  grapher.Grapher
 	signingIdentityUsed                      *bool
+	ctx                                      context.Context
 	keyManagerResolveErr                     error
 }
 
@@ -75,9 +78,11 @@ type CoordinatorDependencyMocks struct {
 	AllComponents       *componentsmocks.AllComponents
 	Domain              *componentsmocks.Domain
 	DomainAPI           *componentsmocks.DomainSmartContract
-	DomainContext       *componentsmocks.DomainContext
+	StateManager        *componentsmocks.StateManager
+	DomainQueryContext  *componentsmocks.DomainQueryContext
 	TXManager           *componentsmocks.TXManager
 	SequencerManager    *componentsmocks.SequencerManager
+	Persistence         *mockpersistence.SQLMockProvider
 }
 
 // copySequencerDefaultsForTest returns a deep copy of SequencerDefaults so tests that mutate
@@ -155,6 +160,15 @@ func copySequencerDefaultsForTest() *pldconf.SequencerConfig {
 		v := *def.Writer.BatchMaxSize
 		copy.Writer.BatchMaxSize = &v
 	}
+	// Very short retry delay for tests
+	copy.EndorseErrorRetry = pldconf.RetryConfigWithMax{
+		RetryConfig: pldconf.RetryConfig{
+			InitialDelay: confutil.P("1ms"),
+			MaxDelay:     confutil.P("1ms"),
+			Factor:       confutil.P(1.0),
+		},
+		MaxAttempts: def.EndorseErrorRetry.MaxAttempts,
+	}
 	return copy
 }
 
@@ -191,12 +205,26 @@ func (b *CoordinatorBuilderForTesting) PooledTransactions(transactions ...transa
 	return b
 }
 
+// AssemblingTransaction marks the single assembly slot as occupied by the given transaction ID,
+// mirroring the state the coordinator holds while a transaction is being assembled.
+func (b *CoordinatorBuilderForTesting) AssemblingTransaction(txID uuid.UUID) *CoordinatorBuilderForTesting {
+	b.assemblingTxID = &txID
+	return b
+}
+
 func (b *CoordinatorBuilderForTesting) GetSequencerConfig() *pldconf.SequencerConfig {
 	return b.sequencerConfig
 }
 
 func (b *CoordinatorBuilderForTesting) OverrideSequencerConfig(config *pldconf.SequencerConfig) *CoordinatorBuilderForTesting {
 	b.sequencerConfig = config
+	return b
+}
+
+// EndorseErrorRetryMaxAttempts sets how many attempts the endorser-side endorsement work makes before
+// reporting an endorsement error back to the requester.
+func (b *CoordinatorBuilderForTesting) EndorseErrorRetryMaxAttempts(n int) *CoordinatorBuilderForTesting {
+	b.sequencerConfig.EndorseErrorRetry.MaxAttempts = confutil.P(n)
 	return b
 }
 
@@ -271,6 +299,11 @@ func (b *CoordinatorBuilderForTesting) AssembleErrorRetryThreshold(n int) *Coord
 	return b
 }
 
+func (b *CoordinatorBuilderForTesting) SignErrorRetryThreshold(n int) *CoordinatorBuilderForTesting {
+	b.sequencerConfig.SignErrorRetryThreshold = confutil.P(n)
+	return b
+}
+
 func (b *CoordinatorBuilderForTesting) BlockHeightTolerance(n uint64) *CoordinatorBuilderForTesting {
 	b.sequencerConfig.BlockHeightTolerance = confutil.P(n)
 	return b
@@ -291,6 +324,11 @@ func (b *CoordinatorBuilderForTesting) SigningIdentityUsed(used bool) *Coordinat
 	return b
 }
 
+func (b *CoordinatorBuilderForTesting) Context(ctx context.Context) *CoordinatorBuilderForTesting {
+	b.ctx = ctx
+	return b
+}
+
 func (b *CoordinatorBuilderForTesting) UseMockClock() *CoordinatorBuilderForTesting {
 	b.useMockClock = true
 	return b
@@ -308,12 +346,16 @@ func (b *CoordinatorBuilderForTesting) Build() (*coordinator, *CoordinatorDepend
 		AllComponents:       componentsmocks.NewAllComponents(b.t),
 		Domain:              componentsmocks.NewDomain(b.t),
 		DomainAPI:           componentsmocks.NewDomainSmartContract(b.t),
-		DomainContext:       componentsmocks.NewDomainContext(b.t),
+		StateManager:        componentsmocks.NewStateManager(b.t),
+		DomainQueryContext:  componentsmocks.NewDomainQueryContext(b.t),
 		TXManager:           componentsmocks.NewTXManager(b.t),
 		SequencerManager:    componentsmocks.NewSequencerManager(b.t),
 	}
 
 	mocks.DomainAPI.On("Domain").Return(mocks.Domain).Maybe()
+	mocks.Domain.On("Name").Return("test-domain").Maybe()
+	mocks.DomainAPI.On("Address").Return(*b.contractAddress).Maybe()
+	mocks.StateManager.On("NewDomainQueryContext", mock.Anything, mock.Anything, mock.Anything).Return(mocks.DomainQueryContext).Maybe()
 
 	if b.useMockTransportWriter {
 		mockTransportWriter := sequencertransportmocks.NewTransportWriter(b.t)
@@ -327,6 +369,7 @@ func (b *CoordinatorBuilderForTesting) Build() (*coordinator, *CoordinatorDepend
 	if err != nil {
 		panic(err)
 	}
+	mocks.Persistence = mp
 
 	localNode := "node1"
 	if b.localNodeName != "" {
@@ -336,6 +379,8 @@ func (b *CoordinatorBuilderForTesting) Build() (*coordinator, *CoordinatorDepend
 	transportManager := componentsmocks.NewTransportManager(b.t)
 	transportManager.On("LocalNodeName").Return(localNode).Maybe()
 	mocks.AllComponents.On("SequencerManager").Return(mocks.SequencerManager).Maybe()
+	mocks.AllComponents.On("TxManager").Return(mocks.TXManager).Maybe()
+	mocks.AllComponents.On("StateManager").Return(mocks.StateManager).Maybe()
 	mocks.AllComponents.On("Persistence").Return(mp.P).Maybe()
 
 	if b.keyManagerResolveErr != nil {
@@ -360,9 +405,7 @@ func (b *CoordinatorBuilderForTesting) Build() (*coordinator, *CoordinatorDepend
 	coordinator := NewCoordinator(
 		b.contractAddress,
 		mocks.DomainAPI,
-		mocks.DomainContext,
 		mocks.AllComponents,
-		nil,
 		nil,
 		transportWriter,
 		clock,
@@ -388,6 +431,10 @@ func (b *CoordinatorBuilderForTesting) Build() (*coordinator, *CoordinatorDepend
 			coordinator.transactionsByID[tx.GetID()] = tx
 			coordinator.pooledTransactions = append(coordinator.pooledTransactions, tx)
 		}
+	}
+	if b.assemblingTxID != nil {
+		coordinator.assemblyInFlight = true
+		coordinator.assemblingTxID = *b.assemblingTxID
 	}
 	coordinator.stateMachineEventLoop.StateMachine().SetCurrentState(b.state)
 
@@ -421,6 +468,9 @@ func (b *CoordinatorBuilderForTesting) Build() (*coordinator, *CoordinatorDepend
 	}
 	if b.coordinatorPriorityList != nil {
 		coordinator.coordinatorPriorityList = b.coordinatorPriorityList
+	}
+	if b.ctx != nil {
+		coordinator.ctx = b.ctx
 	}
 	return coordinator, mocks
 }

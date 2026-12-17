@@ -22,6 +22,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/common/go/pkg/log"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/common"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/coordinator/transaction"
+	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/metrics"
 	"github.com/LFDT-Paladin/paladin/core/internal/sequencer/statemachine"
 )
 
@@ -259,8 +260,8 @@ var stateDefinitionsMap = StateDefinitions{
 				Handlers: []EventHandler{{
 					Actions: []ActionRule{
 						{Action: action_UpdateOriginatorActivity},
-						{Action: action_PropagateHeartbeatIntervalToTransactions},
 						{Action: action_SendHeartbeat},
+						{Action: action_PropagateHeartbeatIntervalToTransactions},
 					},
 				}},
 			},
@@ -412,12 +413,6 @@ var stateDefinitionsMap = StateDefinitions{
 			common.Event_TransactionStateTransition: {
 				Match: statemachine.MatchFirst,
 				Handlers: []EventHandler{{
-					// Newly created transactions will pool immediately (if not blocked by dependencies).
-					// While we don't start selecting for assembly until we're active, we need to reflect
-					// this pooled state by adding them to the pool.
-					Validator: validator_TransactionStateTransitionTo(transaction.State_Pooled),
-					Actions:   []ActionRule{{Action: action_PoolTransaction}},
-				}, {
 					// There is a small chance we have come here from State_Closing and still have transactions in terminal
 					// states from a previous time of actively coordinating that we haven't cleaned up from memory yet,
 					// so we handle that here.
@@ -435,8 +430,8 @@ var stateDefinitionsMap = StateDefinitions{
 					Actions: []ActionRule{
 						{Action: action_UpdateOriginatorActivity},
 						{Action: action_IncrementHeartbeatIntervalCounts},
-						{Action: action_PropagateHeartbeatIntervalToTransactions},
 						{Action: action_SendHeartbeat},
+						{Action: action_PropagateHeartbeatIntervalToTransactions},
 					},
 					Transitions: []Transition{{
 						To: State_Active,
@@ -589,12 +584,6 @@ var stateDefinitionsMap = StateDefinitions{
 			common.Event_TransactionStateTransition: {
 				Match: statemachine.MatchFirst,
 				Handlers: []EventHandler{{
-					// Newly created transactions will pool immediately (if not blocked by dependencies).
-					// While we don't start selecting for assembly until we're active, we need to reflect
-					// this pooled state by adding them to the pool.
-					Validator: validator_TransactionStateTransitionTo(transaction.State_Pooled),
-					Actions:   []ActionRule{{Action: action_PoolTransaction}},
-				}, {
 					// There is a small chance we have come here from State_Closing (via State_Elect) and still have transactions in terminal
 					// states from a previous time of actively coordinating that we haven't cleaned up from memory yet,
 					// so we handle that here.
@@ -625,8 +614,8 @@ var stateDefinitionsMap = StateDefinitions{
 				Handlers: []EventHandler{{
 					Actions: []ActionRule{
 						{Action: action_UpdateOriginatorActivity},
-						{Action: action_PropagateHeartbeatIntervalToTransactions},
 						{Action: action_SendHeartbeat},
+						{Action: action_PropagateHeartbeatIntervalToTransactions},
 					},
 					Transitions: []Transition{{
 						To: State_Idle,
@@ -763,32 +752,29 @@ var stateDefinitionsMap = StateDefinitions{
 					Actions:   []ActionRule{{Action: action_ProcessDelegatedTransactions}},
 				}},
 			},
+			common.Event_GrapherLocksReset: {
+				Match: statemachine.MatchFirst,
+				Handlers: []EventHandler{{
+					// A transaction's assembled outputs will never exist, and the assembly in flight may have
+					// chosen one of them as an input, so cancel it. This could be more nuanced if we could capture
+					// the set of potential states that are being removed as part of unwinding the dependency chain,
+					// and only repool the transaction once assembly is complete if it is using one of these potential
+					// outputs as an input.
+					Actions: []ActionRule{{If: guard_HasTransactionAssembling, Action: action_cancelCurrentlyAssemblingTransaction}},
+				}},
+			},
 			common.Event_TransactionStateTransition: {
 				Match: statemachine.MatchAll,
 				Handlers: []EventHandler{{
-					// This TX is leaving dispatched after being reverted on chain, cancel any transaction being assembled
-					// This could be more nuanced if we could capture the set of potential states that are being removed
-					// as part of unwinding the dependency chain, and only repool the transaction once assembly is complete if
-					// it is using one of these potential outputs as an input.
-					Validator: statemachine.ValidatorAnd(
-						validator_TransactionStateTransitionFrom(transaction.State_Dispatched),
-						validator_TransactionStateTransitionTo(transaction.State_Pooled, transaction.State_Reverted),
-					),
-					Actions: []ActionRule{{If: guard_HasTransactionAssembling, Action: action_cancelCurrentlyAssemblingTransaction}},
-				}, {
-					Validator: validator_TransactionStateTransitionTo(transaction.State_Pooled),
-					Actions:   []ActionRule{{Action: action_PoolTransaction}},
-				}, {
-					Actions: []ActionRule{{If: statemachine.GuardNot(guard_HasTransactionAssembling), Action: action_SelectTransaction}},
-				}, {
-					Validator: validator_TransactionStateTransitionTo(transaction.State_Ready_For_Dispatch),
-					Actions:   []ActionRule{{Action: action_QueueTransactionForDispatch}},
-				}, {
-					Validator: validator_TransactionStateTransitionFrom(transaction.State_Dispatched),
-					Actions:   []ActionRule{{Action: action_NudgeDispatchLoop}},
+					Validator: validator_TransactionStateTransitionFrom(transaction.State_Assembling),
+					Actions:   []ActionRule{{Action: action_ClearAssemblyInFlight}},
 				}, {
 					Validator: validator_TransactionStateTransitionTo(transaction.State_Final, transaction.State_Evicted),
 					Actions:   []ActionRule{{Action: action_CleanUpTransaction}},
+				}, {
+					Actions: []ActionRule{
+						{If: statemachine.GuardNot(guard_HasTransactionAssembling), Action: action_SelectTransaction},
+					},
 				}},
 			},
 			Event_EpochBoundaryReached: {
@@ -832,8 +818,8 @@ var stateDefinitionsMap = StateDefinitions{
 				Handlers: []EventHandler{{
 					Actions: []ActionRule{
 						{Action: action_UpdateOriginatorActivity},
-						{Action: action_PropagateHeartbeatIntervalToTransactions},
 						{Action: action_SendHeartbeat},
+						{Action: action_PropagateHeartbeatIntervalToTransactions},
 					},
 				}},
 			},
@@ -950,29 +936,29 @@ var stateDefinitionsMap = StateDefinitions{
 					Actions:   []ActionRule{{Action: action_ProcessDelegatedTransactions}},
 				}},
 			},
+			common.Event_GrapherLocksReset: {
+				Match: statemachine.MatchFirst,
+				Handlers: []EventHandler{{
+					// A transaction's assembled outputs will never exist, and the assembly in flight may have
+					// chosen one of them as an input, so cancel it. This could be more nuanced if we could capture
+					// the set of potential states that are being removed as part of unwinding the dependency chain,
+					// and only repool the transaction once assembly is complete if it is using one of these potential
+					// outputs as an input.
+					Actions: []ActionRule{{If: guard_HasTransactionAssembling, Action: action_cancelCurrentlyAssemblingTransaction}},
+				}},
+			},
 			common.Event_TransactionStateTransition: {
 				Match: statemachine.MatchAll,
 				Handlers: []EventHandler{{
-					// This TX is leaving dispatched after being reverted on chain, cancel any transaction being assembled
-					// This could be more nuanced if we could capture the set of potential states that are being removed
-					// as part of unwinding the dependency chain, and only repool the transaction once assembly is complete if
-					// it is using one of these potential outputs as an input.
-					Validator: statemachine.ValidatorAnd(
-						validator_TransactionStateTransitionFrom(transaction.State_Dispatched),
-						validator_TransactionStateTransitionTo(transaction.State_Pooled, transaction.State_Reverted),
-					),
-					Actions: []ActionRule{{If: guard_HasTransactionAssembling, Action: action_cancelCurrentlyAssemblingTransaction}},
-				}, {
-					Validator: validator_TransactionStateTransitionTo(transaction.State_Pooled),
-					Actions:   []ActionRule{{Action: action_PoolTransaction}},
-				}, {
-					Actions: []ActionRule{{If: statemachine.GuardNot(guard_HasTransactionAssembling), Action: action_SelectTransaction}},
-				}, {
-					Validator: validator_TransactionStateTransitionTo(transaction.State_Ready_For_Dispatch),
-					Actions:   []ActionRule{{Action: action_QueueTransactionForDispatch}},
+					Validator: validator_TransactionStateTransitionFrom(transaction.State_Assembling),
+					Actions:   []ActionRule{{Action: action_ClearAssemblyInFlight}},
 				}, {
 					Validator: validator_TransactionStateTransitionTo(transaction.State_Final, transaction.State_Evicted),
 					Actions:   []ActionRule{{Action: action_CleanUpTransaction}},
+				}, {
+					Actions: []ActionRule{
+						{If: statemachine.GuardNot(guard_HasTransactionAssembling), Action: action_SelectTransaction},
+					},
 				}, {
 					Validator: validator_TransactionStateTransitionFrom(transaction.State_Dispatched),
 					Transitions: []Transition{{
@@ -1198,12 +1184,11 @@ var stateDefinitionsMap = StateDefinitions{
 							Actions: []ActionRule{{Action: action_ProcessDelegatedTransactions}},
 						},
 						{
-							// Move to active if the current active coordinator has gone idle regardless of priority
-							To: State_Active,
-							If: statemachine.GuardAnd(
-								statemachine.GuardNot(guard_IsHigherPriorityThanCurrentActive),
-								guard_InactiveGracePeriodExceeded,
-							),
+							// Move to active if the current active coordinator has gone idle regardless of priority, as
+							// there is no live coordinator to hand over
+							To:      State_Active,
+							If:      guard_InactiveGracePeriodExceeded,
+							Actions: []ActionRule{{Action: action_ProcessDelegatedTransactions}},
 						},
 					},
 				}},
@@ -1229,6 +1214,7 @@ func (c *coordinator) initializeStateMachineEventLoop(initialState State, eventQ
 		Name:                   fmt.Sprintf("coordinator-%s", c.contractAddress.String()[0:8]),
 		TransitionCallback:     c.onStateTransition,
 		PreProcess:             c.preProcessEvent,
+		Metrics:                metrics.NewEventLoopMetrics(c.metrics, "coordinator"),
 	})
 }
 

@@ -29,8 +29,8 @@ import (
 	"github.com/LFDT-Paladin/paladin/core/internal/publictxmgr/metrics"
 	"github.com/LFDT-Paladin/paladin/core/pkg/blockindexer"
 	"github.com/google/uuid"
-	"github.com/hyperledger/firefly-signer/pkg/ethsigner"
-	"github.com/hyperledger/firefly-signer/pkg/ethtypes"
+	"github.com/hyperledger-firefly/signer/pkg/ethsigner"
+	"github.com/hyperledger-firefly/signer/pkg/ethtypes"
 
 	"github.com/LFDT-Paladin/paladin/common/go/pkg/log"
 	"github.com/LFDT-Paladin/paladin/core/pkg/ethclient"
@@ -241,8 +241,9 @@ func (ptm *pubTxManager) SingleTransactionSubmit(ctx context.Context, txi *compo
 
 	var txs []*pldapi.PublicTx
 	err = ptm.p.Transaction(ctx, func(ctx context.Context, dbTX persistence.DBTX) error {
-		err := ptm.ValidateTransaction(ctx, dbTX, txi)
+		gas, err := ptm.ResolveGasLimit(ctx, dbTX, txi.From, txi.To, txi.Data, &txi.PublicTxOptions)
 		if err == nil {
+			txi.Gas = &gas
 			txs, err = ptm.WriteNewTransactions(ctx, dbTX, []*components.PublicTxSubmission{txi})
 		}
 		return err
@@ -253,50 +254,44 @@ func (ptm *pubTxManager) SingleTransactionSubmit(ctx context.Context, txi *compo
 	return tx, err
 }
 
-func (ptm *pubTxManager) ValidateTransaction(ctx context.Context, dbTX persistence.DBTX, txi *components.PublicTxSubmission) error {
+func (ptm *pubTxManager) ResolveGasLimit(ctx context.Context, dbTX persistence.DBTX, from *pldtypes.EthAddress, to *pldtypes.EthAddress, data pldtypes.HexBytes, options *pldapi.PublicTxOptions) (pldtypes.HexUint64, error) {
 	ctx = log.WithComponent(ctx, "publictxnmanager")
-	log.L(ctx).Tracef("ValidateTransaction transaction: %+v", txi)
 
-	if txi.From == nil {
-		return i18n.NewError(ctx, msgs.MsgInvalidTXMissingFromAddr)
+	if from == nil {
+		return 0, i18n.NewError(ctx, msgs.MsgInvalidTXMissingFromAddr)
 	}
 
-	prepareStart := time.Now()
-	var txType InFlightTxOperation
+	if options.Gas != nil && *options.Gas != 0 {
+		log.L(ctx).Tracef("using the provided gas limit %s for public transaction from %s", *options.Gas, from)
+		return *options.Gas, nil
+	}
 
-	if txi.Gas == nil || *txi.Gas == 0 {
-		gasEstimateResult, err := ptm.ethClient.EstimateGasNoResolve(ctx, buildEthTX(
-			*txi.From,
-			nil, /* nonce not assigned at this point */
-			txi.To,
-			txi.Data,
-			&txi.PublicTxOptions,
-		))
-		if err != nil {
-			log.L(ctx).Errorf("HandleNewTx <%s> error estimating gas for transaction: %+v, request: (%+v)", txType, err, txi)
-			ptm.thMetrics.RecordOperationMetrics(ctx, string(txType), string(GenericStatusFail), time.Since(prepareStart).Seconds())
-			if ethclient.MapSubmissionRejected(err) {
-				// transaction is rejected. We can build a useful error message hopefully by processing the rejection info
-				if len(gasEstimateResult.RevertData) > 0 {
-					// we can use the error dictionary callback to TXManager to look up the ABI
-					// Note: The ABI is already persisted before TXManager calls down into us.
-					err = ptm.rootTxMgr.CalculateRevertError(ctx, dbTX, gasEstimateResult.RevertData)
-					log.L(ctx).Warnf("Estimate gas reverted (%s): %s", err, err)
-				}
-				return err
+	estimateStart := time.Now()
+	gasEstimateResult, err := ptm.ethClient.EstimateGasNoResolve(ctx, buildEthTX(
+		*from,
+		nil, /* nonce not assigned at this point */
+		to,
+		data,
+		options,
+	))
+	if err != nil {
+		log.L(ctx).Errorf("error estimating gas for public transaction from %s: %s", from, err)
+		ptm.thMetrics.RecordOperationMetrics(ctx, string(InFlightTxOperationGasEstimate), string(GenericStatusFail), time.Since(estimateStart).Seconds())
+		if ethclient.MapSubmissionRejected(err) {
+			// transaction is rejected. We can build a useful error message hopefully by processing the rejection info
+			if len(gasEstimateResult.RevertData) > 0 {
+				// we can use the error dictionary callback to TXManager to look up the ABI
+				// Note: The ABI is already persisted before TXManager calls down into us.
+				err = ptm.rootTxMgr.CalculateRevertError(ctx, dbTX, gasEstimateResult.RevertData)
+				log.L(ctx).Warnf("Estimate gas reverted (%s): %s", err, err)
 			}
-			return err
 		}
-		factoredGasLimit := pldtypes.HexUint64((float64)(gasEstimateResult.GasLimit) * ptm.gasEstimateFactor)
-		txi.Gas = &factoredGasLimit
-		log.L(ctx).Tracef("HandleNewTx <%s> using the estimated gas limit %s multiplied by the gas estimate factor %.f (=%s) for transaction: %+v", txType, gasEstimateResult.GasLimit, ptm.gasEstimateFactor, factoredGasLimit, txi)
-	} else {
-		log.L(ctx).Tracef("HandleNewTx <%s> using the provided gas limit %s for transaction: %+v", txType, txi.Gas, txi)
+		return 0, err
 	}
-
-	ptm.thMetrics.RecordOperationMetrics(ctx, string(txType), string(GenericStatusSuccess), time.Since(prepareStart).Seconds())
-	log.L(ctx).Debugf("HandleNewTx <%s> transaction validated and nonce assignment intent created for %s", txType, txi.From)
-	return nil
+	factoredGasLimit := pldtypes.HexUint64((float64)(gasEstimateResult.GasLimit) * ptm.gasEstimateFactor)
+	ptm.thMetrics.RecordOperationMetrics(ctx, string(InFlightTxOperationGasEstimate), string(GenericStatusSuccess), time.Since(estimateStart).Seconds())
+	log.L(ctx).Debugf("estimated gas limit %s for public transaction from %s (estimate %s, factor %.2f)", factoredGasLimit, from, gasEstimateResult.GasLimit, ptm.gasEstimateFactor)
+	return factoredGasLimit, nil
 }
 
 func (ptm *pubTxManager) WriteNewTransactions(ctx context.Context, dbTX persistence.DBTX, transactions []*components.PublicTxSubmission) (pubTxns []*pldapi.PublicTx, err error) {
@@ -314,8 +309,11 @@ func (ptm *pubTxManager) WriteNewTransactions(ctx context.Context, dbTX persiste
 
 	persistedTransactions := make([]*DBPublicTxn, len(transactions))
 	for i, txi := range transactions {
+		if txi.From == nil {
+			return nil, i18n.NewError(ctx, msgs.MsgInvalidTXMissingFromAddr)
+		}
 		persistedTransactions[i] = &DBPublicTxn{
-			From:            *txi.From, // safe because validated in ValidateTransaction
+			From:            *txi.From,
 			To:              txi.To,
 			Gas:             txi.Gas.Uint64(),
 			Value:           txi.Value,
@@ -327,8 +325,7 @@ func (ptm *pubTxManager) WriteNewTransactions(ctx context.Context, dbTX persiste
 	// All the nonce processing to this point should have ensured we do not have a conflict on nonces.
 	// It is the caller's responsibility to ensure we do not have a conflict on transaction+resubmit_idx.
 	if len(persistedTransactions) > 0 {
-		err = dbTX.DB().
-			WithContext(ctx).
+		err = dbTX.DB(ctx).
 			Table("public_txns").
 			Clauses(clause.Returning{Columns: []clause.Column{{Name: "pub_txn_id"}}}).
 			Create(persistedTransactions).
@@ -349,8 +346,7 @@ func (ptm *pubTxManager) WriteNewTransactions(ctx context.Context, dbTX persiste
 			}
 		}
 		if len(publicTxBindings) > 0 {
-			err = dbTX.DB().
-				WithContext(ctx).
+			err = dbTX.DB(ctx).
 				Table("public_txn_bindings").
 				Create(publicTxBindings).
 				Error
@@ -392,8 +388,7 @@ func (ptm *pubTxManager) WriteReceivedPublicTransactionSubmissions(ctx context.C
 	}
 
 	if len(persistedTransactions) > 0 {
-		err = dbTX.DB().
-			WithContext(ctx).
+		err = dbTX.DB(ctx).
 			Table("public_txns").
 			Clauses(
 				clause.OnConflict{
@@ -418,8 +413,7 @@ func (ptm *pubTxManager) WriteReceivedPublicTransactionSubmissions(ctx context.C
 				continue
 			}
 			existing := &DBPublicTxn{}
-			err = dbTX.DB().
-				WithContext(ctx).
+			err = dbTX.DB(ctx).
 				Table("public_txns").
 				Where(`"from" = ? AND nonce = ?`, tx.From, tx.Nonce).
 				Take(existing).
@@ -456,8 +450,7 @@ func (ptm *pubTxManager) WriteReceivedPublicTransactionSubmissions(ctx context.C
 	}
 
 	if len(dbBindings) > 0 {
-		err = dbTX.DB().
-			WithContext(ctx).
+		err = dbTX.DB(ctx).
 			Table("public_txn_bindings").
 			Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "pub_txn_id"}},
@@ -471,8 +464,7 @@ func (ptm *pubTxManager) WriteReceivedPublicTransactionSubmissions(ctx context.C
 	}
 
 	if len(dbSubmissions) > 0 {
-		err = dbTX.DB().
-			WithContext(ctx).
+		err = dbTX.DB(ctx).
 			Table("public_submissions").
 			Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "tx_hash"}},
@@ -489,8 +481,7 @@ func (ptm *pubTxManager) WriteReceivedPublicTransactionSubmissions(ctx context.C
 }
 
 func (ptm *pubTxManager) writeUpdatedTransaction(ctx context.Context, dbTX persistence.DBTX, pubTXID uint64, from pldtypes.EthAddress, newPtx *DBPublicTxn) error {
-	err := dbTX.DB().
-		WithContext(ctx).
+	err := dbTX.DB(ctx).
 		Table("public_txns").
 		Where("pub_txn_id = ?", pubTXID).
 		Updates(newPtx).
@@ -565,8 +556,7 @@ func (ptm *pubTxManager) QueryPublicTxForTransactions(ctx context.Context, dbTX 
 }
 
 func (ptm *pubTxManager) queryPublicTxWithBinding(ctx context.Context, dbTX persistence.DBTX, scopeToTxns []uuid.UUID, jq *query.QueryJSON) ([]*pldapi.PublicTxWithBinding, error) {
-	q := dbTX.DB().Table("public_txns").
-		WithContext(ctx).
+	q := dbTX.DB(ctx).Table("public_txns").
 		Joins("Completed")
 	if jq != nil {
 		q = filters.BuildGORM(ctx, jq, q, components.PublicTxFilterFields)
@@ -601,8 +591,7 @@ func (ptm *pubTxManager) CheckTransactionCompleted(ctx context.Context, pubTxnID
 	// A non existent transaction results in false
 	ctx = log.WithComponent(ctx, "publictxnmanager")
 	var ptxs []*DBPublicTxn
-	err := ptm.p.DB().
-		WithContext(ctx).
+	err := ptm.p.DB(ctx).
 		Table("public_txns").
 		Where(`"public_txns"."pub_txn_id" = ?`, pubTxnID).
 		Joins("Completed").
@@ -692,8 +681,7 @@ func mapPersistedSubmissionData(pSub *DBPubTxnSubmission) *pldapi.PublicTxSubmis
 
 func (ptm *pubTxManager) getTransactionSubmissions(ctx context.Context, dbTX persistence.DBTX, pubTxnIDs []uint64) ([]*DBPubTxnSubmission, error) {
 	var ptxs []*DBPubTxnSubmission
-	err := dbTX.DB().
-		WithContext(ctx).
+	err := dbTX.DB(ctx).
 		Table("public_submissions").
 		Where("pub_txn_id IN (?)", pubTxnIDs).
 		Order("created DESC").
@@ -721,8 +709,7 @@ func (ptm *pubTxManager) ResumeTransaction(ctx context.Context, from pldtypes.Et
 func (ptm *pubTxManager) UpdateTransaction(ctx context.Context, id uuid.UUID, pubTXID uint64, from *pldtypes.EthAddress, tx *pldapi.TransactionInput, publicTxData []byte, txmgrDBUpdate func(dbTX persistence.DBTX) error) error {
 	ctx = log.WithComponent(ctx, "publictxnmanager")
 	ptxs := []*DBPublicTxn{}
-	err := ptm.p.DB().
-		WithContext(ctx).
+	err := ptm.p.DB(ctx).
 		Table("public_txns").
 		Where(`"pub_txn_id" = ?`, pubTXID).
 		Where("dispatcher = ? OR dispatcher = ''", ptm.nodeName).
@@ -747,23 +734,11 @@ func (ptm *pubTxManager) UpdateTransaction(ctx context.Context, id uuid.UUID, pu
 		return i18n.NewError(ctx, msgs.MsgTransactionAlreadyComplete, id)
 	}
 
-	if tx.Gas == nil || *tx.Gas == 0 {
-		ethTx := buildEthTX(*from, nil, tx.To, publicTxData, &tx.PublicTxOptions)
-		gasEstimateResult, err := ptm.ethClient.EstimateGasNoResolve(ctx, ethTx)
-		if err != nil {
-			log.L(ctx).Errorf("EstimateGas error estimating gas for transaction: %+v, request: (%+v)", err, ethTx)
-			if ethclient.MapSubmissionRejected(err) {
-				// transaction is rejected. We can build a useful error message hopefully by processing the rejection info
-				if len(gasEstimateResult.RevertData) > 0 {
-					// we can use the error dictionary callback to TXManager to look up the ABI
-					err = ptm.rootTxMgr.CalculateRevertError(ctx, ptm.p.NOTX(), gasEstimateResult.RevertData)
-					log.L(ctx).Warnf("Estimate gas reverted: %s", err.Error())
-				}
-			}
-			return err
-		}
-		tx.Gas = &gasEstimateResult.GasLimit
+	gas, err := ptm.ResolveGasLimit(ctx, ptm.p.NOTX(), from, tx.To, publicTxData, &tx.PublicTxOptions)
+	if err != nil {
+		return err
 	}
+	tx.Gas = &gas
 
 	newPtx := &DBPublicTxn{
 		From:            *from,
@@ -869,7 +844,7 @@ func (ptm *pubTxManager) GetPublicTransactionForHash(ctx context.Context, dbTX p
 	ctx = log.WithComponent(ctx, "publictxnmanager")
 	var publicTxnIDs []uint64
 	var txns []*pldapi.PublicTxWithBinding
-	err := dbTX.DB().
+	err := dbTX.DB(ctx).
 		Table("public_submissions").
 		Model(DBPubTxnSubmission{}).
 		Where(`tx_hash = ?`, hash).
@@ -900,7 +875,7 @@ func (ptm *pubTxManager) MatchUpdateConfirmedTransactions(ctx context.Context, d
 		txHashes[i] = itx.Hash
 	}
 	var lookups []*bindingsMatchingSubmission
-	err := dbTX.DB().
+	err := dbTX.DB(ctx).
 		Table("public_txn_bindings").
 		Select(`"transaction"`, "sender", "contract_address", `"tx_type"`, `"Submission"."pub_txn_id"`, `"Submission"."tx_hash"`).
 		Joins("Submission").
@@ -944,7 +919,7 @@ func (ptm *pubTxManager) MatchUpdateConfirmedTransactions(ctx context.Context, d
 	if len(completions) > 0 {
 		// We have some completions to persist - in the same order as the confirmations that came in
 		log.L(ctx).Tracef("MatchUpdateConfirmedTransactions: Writing %d completions to 'public_completions'", len(completions))
-		err := dbTX.DB().
+		err := dbTX.DB(ctx).
 			Table("public_completions").
 			Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "pub_txn_id"}},
@@ -953,6 +928,19 @@ func (ptm *pubTxManager) MatchUpdateConfirmedTransactions(ctx context.Context, d
 			Create(completions).
 			Error
 		if err != nil {
+			return nil, err
+		}
+		// Denormalize the completion onto public_txns in the same dbTX, so the poll loop
+		// can filter on a partial index instead of anti-joining public_completions.
+		completedIDs := make([]uint64, len(completions))
+		for i, c := range completions {
+			completedIDs[i] = c.PublicTxnID
+		}
+		if err := dbTX.DB(ctx).
+			Table("public_txns").
+			Where(`"pub_txn_id" IN (?)`, completedIDs).
+			Update("completed", true).
+			Error; err != nil {
 			return nil, err
 		}
 		ptm.thMetrics.IncCompletedTransactionsByN(uint64(len(completions)))

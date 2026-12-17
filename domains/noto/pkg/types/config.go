@@ -18,7 +18,7 @@ package types
 import (
 	"github.com/LFDT-Paladin/paladin/sdk/go/pkg/pldtypes"
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/domain"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
 )
 
 type DomainConfig struct {
@@ -125,8 +125,6 @@ var NotoTransactionDataABI_V1 = &abi.ParameterArray{
 	{Name: "infoStates", Type: "bytes32[]"},
 }
 
-type DomainHandler = domain.DomainHandler[NotoParsedConfig]
-type DomainCallHandler = domain.DomainCallHandler[NotoParsedConfig]
 type ParsedTransaction = domain.ParsedTransaction[NotoParsedConfig]
 
 const (

@@ -33,7 +33,7 @@ import (
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/plugintk"
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/prototk"
 	pb "github.com/LFDT-Paladin/paladin/toolkit/pkg/prototk"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -228,7 +228,7 @@ func (h *transferHandler) Prepare(ctx context.Context, tx *types.ParsedTransacti
 		return nil, i18n.NewError(ctx, msgs.MsgErrorUnmarshalProvingRes, err)
 	}
 
-	inputSize := common.GetInputSize(len(req.InputStates))
+	inputSize := common.GetCircuitSize(len(req.InputStates), len(req.OutputStates))
 	inputs, err := utxosFromInputStates(ctx, req.InputStates, inputSize)
 	if err != nil {
 		return nil, err

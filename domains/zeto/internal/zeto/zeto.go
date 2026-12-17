@@ -43,8 +43,8 @@ import (
 	"github.com/LFDT-Paladin/paladin/toolkit/pkg/verifiers"
 	"github.com/LFDT-Paladin/smt/pkg/utxo"
 	"github.com/LFDT-Paladin/smt/pkg/utxo/core"
-	"github.com/hyperledger/firefly-signer/pkg/abi"
-	"github.com/hyperledger/firefly-signer/pkg/ethtypes"
+	"github.com/hyperledger-firefly/signer/pkg/abi"
+	"github.com/hyperledger-firefly/signer/pkg/ethtypes"
 	"github.com/iden3/go-iden3-crypto/babyjub"
 )
 
@@ -697,6 +697,22 @@ func (z *Zeto) validateDataState(ctx context.Context, state *prototk.EndorsableS
 	return z.validateStateHash(ctx, hash, state)
 }
 
+func (z *Zeto) validateNFTState(ctx context.Context, state *prototk.EndorsableState) (string, error) {
+	log.L(ctx).Debugf("validating nft state hash: %+v\n", state)
+	var nft types.ZetoNFToken
+	err := json.Unmarshal([]byte(state.StateDataJson), &nft)
+	if err != nil {
+		log.L(ctx).Errorf("Error unmarshalling nft state data: %s", err)
+		return "", i18n.NewError(ctx, msgs.MsgErrorUnmarshalStateData, err)
+	}
+	hash, err := nft.Hash(ctx)
+	if err != nil {
+		log.L(ctx).Errorf("Error hashing nft state data: %s", err)
+		return "", err
+	}
+	return z.validateStateHash(ctx, hash, state)
+}
+
 func (z *Zeto) validateStateHash(ctx context.Context, hash *pldtypes.HexUint256, state *prototk.EndorsableState) (string, error) {
 	hashString := common.HexUint256To32ByteHexString(hash)
 	if state.Id == "" {
@@ -726,6 +742,10 @@ func (z *Zeto) ValidateStateHashes(ctx context.Context, req *prototk.ValidateSta
 			if id, err = z.validateDataState(ctx, state); err != nil {
 				return nil, err
 			}
+		case z.NFTSchemaID():
+			if id, err = z.validateNFTState(ctx, state); err != nil {
+				return nil, err
+			}
 		}
 		res.StateIds = append(res.StateIds, id)
 
@@ -750,8 +770,7 @@ func (z *Zeto) ExecCall(ctx context.Context, req *prototk.ExecCallRequest) (*pro
 }
 
 func (z *Zeto) BuildReceipt(ctx context.Context, req *prototk.BuildReceiptRequest) (*prototk.BuildReceiptResponse, error) {
-	// TODO: Event logs for transfers would be great for Noto
-	return nil, i18n.NewError(ctx, msgs.MsgNoDomainReceipt)
+	return z.buildReceipt(ctx, req)
 }
 
 func (z *Zeto) ConfigurePrivacyGroup(ctx context.Context, req *prototk.ConfigurePrivacyGroupRequest) (*prototk.ConfigurePrivacyGroupResponse, error) {
